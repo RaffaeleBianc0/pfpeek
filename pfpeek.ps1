@@ -80,12 +80,12 @@
         for fixed EUR amounts. Mixed targets use percentages of total holdings;
         their sum need not equal the current portfolio value.
 
-    WHAT'S NEW IN v2.22:
+    WHAT'S NEW:
         * Connect benchmark and portfolio chart points into continuous lines.
 
 .NOTES
     AUTHOR:      Raffaele Bianco, GitHub Copilot, Claude, Gemini
-    VERSION:     2.22 (2026-12-29)
+    VERSION:     3.00 (2026-12-29)
     BLOG POST:   https://www.raffaelebianco.it/blog/p/pfpeek/
     GITHUB REPO: https://github.com/RaffaeleBianc0/pfpeek
 #>
