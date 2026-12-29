@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to pfpeek.config.json and keep only the settings you need. Keys starting with _ are ignored.",
+  "refreshMinutes": 15,
+  "tickerSuffix": ".MI",
+  "startDate": "03/08/2024",
+  "csvPath": "",
+  "manualTransactionsCsv": "",
+  "logFolder": "",
+  "exportFolder": "exported",
+  "showValuesInTitle": true,
+  "hideAmounts": true,
+  "targets": { "EQTY": 80, "MMKT": 15, "COMM": 5 },
+  "tolerancePoints": 2,
+  "contribution": 0,
+  "benchmark": { "VWCE.MI": 100 }
+}

@@ -17,24 +17,82 @@
         * Adaptive console layout.
         * Braille-based sparkline charts for intraday and long-term performance.
         * Comprehensive financial metrics including XIRR/MWRR, expenses, and trades breakdown.
-        * Yahoo Finance retries, cached-quote fallback, and visible stale or missing quote status.
-        * Automated TSV logging of portfolio metrics and quote quality.
+        * Yahoo Finance responses are cached in pfpeek-yahoo-cache.xml beside
+          the script for the configured refresh interval, including on manual
+          refresh; retries and stale or missing quote warnings remain available.
+        * Amounts are masked on startup unless hideAmounts is explicitly false.
+        * Portfolio metrics and quote quality saved to pfpeek-history.tsv.
+          Existing pfpeek-log.tsv files are left untouched; rename one to
+          pfpeek-history.tsv before starting to continue its history.
+        * EUR conversion for foreign-currency quotes; intraday FX and manual
+          asset cost conversions use the latest rate, not acquisition-time FX.
+        * Returns cover CSV transactions only; extra manual assets without
+          transactions are excluded. Purchase/sale P/L excludes separately
+          recorded commissions, which are reported in the expense summary.
+        * TWRR/MWRR are unavailable when funding must be inferred, cash becomes
+          negative, transaction types are unsupported, or quotes are missing.
+        * Data problems are flagged in the header (red: errors, yellow: warnings,
+          cyan: notes only); press H to open a window that explains each cause,
+          effect and fix with an example. Press Esc to quit.
+        * The window title summarizes today's change (amount optional, see
+          $showValuesInTitle), data time and an icon for data problems.
+        * Allocation by category or ticker with targets, drift, amounts to
+          buy/sell and a buy-only plan for new money (key A, then C).
+        * Benchmark comparison (default VWCE.MI, or a weighted mix): returns over
+          1M, 6M, YTD, 1Y and since start, plus the value the same deposits and
+          withdrawals would have today (key B).
+        * Allocation and benchmark views display their available shortcuts.
+        * CSV/JSON snapshots (key E or -Export) saved as
+          exported\pfpeek-export-yyyyMMdd-HHmmss.*, and one-off report (-Once).
+        * During a refresh the previous report stays visible under the progress bar.
+        * Optional settings file, so the script does not need to be edited.
+
+    KEYS:
+        R refresh now         P chart period (All, 1Y, YTD, 6M, 1M)
+        S sort positions      M hide/show amounts
+        A allocation          B benchmark
+        E export CSV+JSON     H help
+        Esc back / quit
+
+    COMMAND LINE:
+        .\pfpeek.ps1                      interactive report
+        .\pfpeek.ps1 -Once                print the report once and exit
+        .\pfpeek.ps1 -Export csv          save a snapshot and exit (csv or json)
+        .\pfpeek.ps1 -ConfigPath x.json   use another settings file
+        Unattended runs exit with code 1 if data cannot be downloaded or saved.
+
+    SETTINGS FILE (pfpeek.config.json):
+        csvPath, manualTransactionsCsv, useCsvPortfolio, tickerSuffix,
+        manualAssets, assetsSorting, refreshMinutes, startDate, logFolder,
+        exportFolder, showValuesInTitle, hideAmounts, targets, tolerancePoints,
+        contribution, benchmark. All optional; they override the script values.
 
     WHAT'S NEW IN v2:
         * Refreshes periodically.
         * Layout adapts to smaller consoles / bigger fonts.
+        * The report adapts to small consoles, first hiding per-ticker charts,
+          then retaining the Daily chart and each ticker's Daily values.
         * Yahoo requests report clearer failures, retry transient errors with bounded backoff, and reuse cached quotes when available.
-        * Stale and missing quotes are identified in the report and recorded in the TSV log.
+        * Stale and missing quotes are flagged in the report, explained in the H window and recorded in the TSV log.
 
 .NOTES
     AUTHOR:      Raffaele Bianco, GitHub Copilot, Claude, Gemini
-    VERSION:     2.00 (2026-11-19)
+    VERSION:     2.12 (2026-12-29)
+    VERSIONING:  every change to this script increases VERSION by 0.01.
     BLOG POST:   https://www.raffaelebianco.it/blog/p/pfpeek/
     GITHUB REPO: https://github.com/RaffaeleBianc0/pfpeek
 #>
 
 [CmdletBinding()]
-param([switch]$CoreOnly)
+param(
+    [switch]$CoreOnly,
+    # Print the report once and exit.
+    [switch]$Once,
+    # Save a snapshot and exit (add -Once to also print the report).
+    [ValidateSet("csv", "json")][string]$Export,
+    # Settings file; default: pfpeek.config.json in the script folder.
+    [string]$ConfigPath
+)
 
 
 # === CONFIGURATION STARTS HERE =============================================
@@ -90,14 +148,18 @@ if (-not [int]::TryParse([string]$refreshCountdown, [ref]$refreshIntervalMinutes
     throw "Configuration error: refreshCountdown must be a positive whole number of minutes."
 }
 $refreshCountdown = $refreshIntervalMinutes
-$minWidth = 102
+$minWidth = 40
 
 # Custom start date for the overall chart
 # (put your first investment date here, or leave empty to use the oldest date read from the CSV):
 $startDateConfig = "03/08/2024"
 
-# Logging folder (if $null, the TSV log is saved in the same folder as the script):
+# History folder (if $null, pfpeek-history.tsv is saved in the same folder as the script):
 $logFolder = $null   # Common alternative: $env:TEMP
+
+# Day change amount in the window title, which is also visible in the taskbar and while
+# screen sharing. $false shows only the day change percentage.
+$showValuesInTitle = $true
 
 # === CONFIGURATION ENDS HERE ===============================================
 
@@ -108,11 +170,32 @@ $script:DirectaCsvHeaderFields = @(
 )
 
 $script:lastGoodQuotes = @{}
+$script:yahooResponseCache = [System.Collections.Concurrent.ConcurrentDictionary[string,object]]::new()
+$script:yahooCacheMinutes = $refreshCountdown
+$script:yahooWebSession = $null
+$script:yahooCrumb = $null
+$script:dataIssues = [ordered]@{}
 
 function Get-VisibleLength {
     param([AllowNull()][string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return 0 }
     return ([regex]::Replace($Text, "\x1b\[[0-9;]*[a-zA-Z]", "")).Length
+}
+
+function Format-NumberLocalized {
+    param($Value, $Decimals = 2)
+    if ($null -eq $Value) { return "" }
+    $formatted = ([double]$Value).ToString(("F" + $Decimals), [System.Globalization.CultureInfo]::InvariantCulture)
+    return $formatted.Replace(".", ",")
+}
+
+function Format-QtyLocalized {
+    param($Value)
+    if ($null -eq $Value) { return "" }
+    if ($Value -is [double] -or $Value -is [single]) {
+        $Value = [decimal]::Parse($Value.ToString("R", [System.Globalization.CultureInfo]::InvariantCulture), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    return ([decimal]$Value).ToString("0.############################", [System.Globalization.CultureInfo]::GetCultureInfo("it-IT"))
 }
 
 function Get-IntradayTimelineLayout {
@@ -197,12 +280,103 @@ function Get-IntradayTimelineLayout {
     }
 }
 
+function Test-YahooQuote {
+    param($Quote)
+    if ($null -eq $Quote) { return $false }
+    foreach ($property in @("regularMarketPrice", "regularMarketPreviousClose")) {
+        $value = $Quote.$property
+        if ($null -eq $value -or $value -isnot [ValueType]) { return $false }
+        $number = [double]$value
+        if ([double]::IsNaN($number) -or [double]::IsInfinity($number) -or $number -le 0) { return $false }
+    }
+    return -not [string]::IsNullOrWhiteSpace([string]$Quote.currency)
+}
+
+function Get-YahooCacheKey {
+    param([string]$Url)
+    return ($Url -replace '&(?:crumb|period2)=[^&]*', '')
+}
+
+function Get-CachedYahooResponse {
+    param([string]$Url, [datetime]$Now = (Get-Date))
+    if (-not $Url -or $null -eq $script:yahooResponseCache) { return $null }
+    $key = Get-YahooCacheKey $Url
+    $entry = $null
+    if (-not $script:yahooResponseCache.TryGetValue($key, [ref]$entry)) { return $null }
+    if ($null -eq $entry -or $null -eq $entry.Data -or $entry.FetchedAt -isnot [datetime]) { return $null }
+    $age = $Now - $entry.FetchedAt
+    if ($age.TotalSeconds -lt 0 -or $age.TotalMinutes -ge $script:yahooCacheMinutes) { return $null }
+    return $entry
+}
+
+function Test-YahooCacheResponse {
+    param([string]$Url, $Response)
+    if ($Url -match '/v7/finance/quote\?symbols=([^&]+)') {
+        $quotes = @($Response.quoteResponse.result)
+        foreach ($symbol in ([uri]::UnescapeDataString($Matches[1]) -split ',')) {
+            $matching = @($quotes | Where-Object { $_.symbol -eq $symbol -and (Test-YahooQuote $_) })
+            if ($matching.Count -eq 0) { return $false }
+        }
+        return $true
+    }
+    if ($Url -match '/v8/finance/chart/') {
+        $result = @($Response.chart.result)[0]
+        if ($null -eq $result -or @($result.timestamp).Count -eq 0) { return $false }
+        foreach ($price in @($result.indicators.quote[0].close)) {
+            if ($null -ne $price -and $price -is [ValueType] -and [double]$price -gt 0 -and
+                -not [double]::IsInfinity([double]$price)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Import-YahooResponseCache {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        $entries = Import-Clixml -LiteralPath $Path -ErrorAction Stop
+        foreach ($entry in $entries) {
+            if ($entry.Key -isnot [string] -or $entry.FetchedAt -isnot [datetime] -or $null -eq $entry.Data) {
+                throw "Invalid cache entry."
+            }
+            $script:yahooResponseCache[$entry.Key] = $entry
+        }
+    }
+    catch {
+        $script:yahooResponseCache.Clear()
+        Write-Warning "Cannot read Yahoo cache '$Path': $($_.Exception.Message). Data will be downloaded again."
+    }
+}
+
+function Export-YahooResponseCache {
+    param([string]$Path)
+    $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    $backup = "$temporary.bak"
+    try {
+        $entries = @($script:yahooResponseCache.GetEnumerator() | ForEach-Object {
+                if ($null -ne (Get-CachedYahooResponse -Url $_.Key)) { $_.Value }
+            })
+        if ($entries.Count -eq 0) { return }
+        Export-Clixml -LiteralPath $temporary -InputObject $entries -Depth 30 -ErrorAction Stop
+        if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($temporary, $Path, $backup) }
+        else { [System.IO.File]::Move($temporary, $Path) }
+    }
+    catch {
+        Write-Warning "Cannot save Yahoo cache '$Path': $($_.Exception.Message)."
+    }
+    finally {
+        if ([System.IO.File]::Exists($temporary)) { [System.IO.File]::Delete($temporary) }
+        if ([System.IO.File]::Exists($backup)) { [System.IO.File]::Delete($backup) }
+    }
+}
+
 function Resolve-QuoteSnapshot {
     param(
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$FreshQuotes,
         [Parameter(Mandatory = $true)][object[]]$Assets,
         [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Cache,
-        [datetime]$FetchedAt = (Get-Date)
+        [datetime]$FetchedAt = (Get-Date),
+        [datetime]$QuoteFetchedAt = $FetchedAt
     )
 
     $resolvedQuotes = @{}
@@ -210,12 +384,12 @@ function Resolve-QuoteSnapshot {
     $missingQuotes = [System.Collections.Generic.List[string]]::new()
     foreach ($asset in $Assets) {
         $ticker = [string]$asset.Ticker
-        if ($FreshQuotes.Contains($ticker) -and $null -ne $FreshQuotes[$ticker]) {
+        if ($FreshQuotes.Contains($ticker) -and (Test-YahooQuote $FreshQuotes[$ticker])) {
             $quote = $FreshQuotes[$ticker]
-            $Cache[$ticker] = [pscustomobject]@{ Quote = $quote; FetchedAt = $FetchedAt }
+            $Cache[$ticker] = [pscustomobject]@{ Quote = $quote; FetchedAt = $QuoteFetchedAt }
             $resolvedQuotes[$ticker] = $quote
         }
-        elseif ($Cache.Contains($ticker) -and $null -ne $Cache[$ticker].Quote) {
+        elseif ($Cache.Contains($ticker) -and (Test-YahooQuote $Cache[$ticker].Quote)) {
             $cachedQuote = $Cache[$ticker]
             $resolvedQuotes[$ticker] = $cachedQuote.Quote
             $age = $FetchedAt - [datetime]$cachedQuote.FetchedAt
@@ -255,15 +429,99 @@ function Get-YahooRequestFailureSummary {
     return $ErrorRecord.Exception.Message
 }
 
+function Get-CurrencySpecification {
+    param([string]$Currency)
+    if ($Currency -ceq "GBp") { return [pscustomobject]@{ Code = "GBP"; Scale = 0.01 } }
+    if ($Currency -cnotmatch '^[A-Z]{3}$') { throw "Unsupported quote currency '$Currency'." }
+    return [pscustomobject]@{ Code = $Currency; Scale = 1.0 }
+}
+
+function Get-YahooEuroExchangeRate {
+    param([string]$Currency, [long]$StartUnix, [long]$NowUnix, $WebSession)
+
+    $spec = Get-CurrencySpecification $Currency
+    if ($spec.Code -eq "EUR") {
+        return [pscustomobject]@{ Current = $spec.Scale; Previous = $spec.Scale; Timestamps = [long[]]@(); Rates = [double[]]@(); Scale = $spec.Scale }
+    }
+    $symbol = "$($spec.Code)EUR=X"
+    $encoded = [uri]::EscapeDataString($symbol)
+    $url = "https://query2.finance.yahoo.com/v8/finance/chart/${encoded}?period1=$StartUnix&period2=$NowUnix&interval=1d"
+    $response = Invoke-YahooRequestWithRetry -CacheUrl $url -Request {
+        Invoke-RestMethod -Uri $url -WebSession $WebSession -Method Get -TimeoutSec 10 -ErrorAction Stop
+    }
+    $result = $response.chart.result[0]
+    if ($null -eq $result -or $null -eq $result.meta.regularMarketPrice) {
+        throw "Missing current or previous EUR exchange rate for $Currency."
+    }
+    $current = [double]$result.meta.regularMarketPrice
+    $previousRate = $result.meta.previousClose
+    if ($null -eq $previousRate) {
+        $dayUrl = "https://query2.finance.yahoo.com/v8/finance/chart/${encoded}?range=1d&interval=2m"
+        $dayResponse = Invoke-YahooRequestWithRetry -CacheUrl $dayUrl -Request {
+            Invoke-RestMethod -Uri $dayUrl -WebSession $WebSession -Method Get -TimeoutSec 10 -ErrorAction Stop
+        }
+        $previousRate = $dayResponse.chart.result[0].meta.chartPreviousClose
+    }
+    if ($null -eq $previousRate) { throw "Missing previous EUR exchange rate for $Currency." }
+    $previous = [double]$previousRate
+    if ($current -le 0 -or $previous -le 0 -or [double]::IsNaN($current) -or [double]::IsNaN($previous) -or
+        [double]::IsInfinity($current) -or [double]::IsInfinity($previous)) {
+        throw "Invalid EUR exchange rate for $Currency."
+    }
+    $times = [System.Collections.Generic.List[long]]::new()
+    $rates = [System.Collections.Generic.List[double]]::new()
+    $closes = $result.indicators.quote[0].close
+    for ($i = 0; $i -lt @($result.timestamp).Count; $i++) {
+        $rate = $closes[$i]
+        if ($null -eq $rate -or $rate -isnot [ValueType]) { continue }
+        $rate = [double]$rate
+        if ($rate -le 0 -or [double]::IsNaN($rate) -or [double]::IsInfinity($rate)) { continue }
+        $times.Add([long]$result.timestamp[$i])
+        $rates.Add($rate * $spec.Scale)
+    }
+    if ($times.Count -eq 0) { throw "No historical EUR exchange rates for $Currency." }
+    return [pscustomobject]@{
+        Current = $current * $spec.Scale
+        Previous = $previous * $spec.Scale
+        Timestamps = $times.ToArray()
+        Rates = $rates.ToArray()
+        Scale = $spec.Scale
+    }
+}
+
+function Convert-HistoryToEuro {
+    param([long[]]$Timestamps, [double[]]$Prices, $ExchangeRate)
+    if ($Timestamps.Count -ne $Prices.Count) { throw "Historical price and timestamp counts differ." }
+    $converted = [double[]]::new($Prices.Count)
+    for ($i = 0; $i -lt $Prices.Count; $i++) {
+        $rate = if ($ExchangeRate.Timestamps.Count -eq 0) {
+            $ExchangeRate.Scale
+        } else {
+            $index = Find-LastTimestampIndex -Timestamps $ExchangeRate.Timestamps -Target $Timestamps[$i]
+            if ($index -ge 0) { $ExchangeRate.Rates[$index] } else { [double]::NaN }
+        }
+        $converted[$i] = $Prices[$i] * $rate
+    }
+    return , $converted
+}
+
 function Invoke-YahooRequestWithRetry {
     param(
         [Parameter(Mandatory = $true)][scriptblock]$Request,
+        [string]$CacheUrl,
         [ValidateRange(1, 5)][int]$MaxAttempts = 3
     )
 
+    $cached = Get-CachedYahooResponse -Url $CacheUrl
+    if ($null -ne $cached) { return $cached.Data }
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         try {
-            return & $Request
+            $response = & $Request
+            if ($CacheUrl -and (Test-YahooCacheResponse -Url $CacheUrl -Response $response)) {
+                $key = Get-YahooCacheKey $CacheUrl
+                $script:yahooResponseCache[$key] = [pscustomobject]@{ Key = $key; FetchedAt = Get-Date; Data = $response }
+            }
+            return $response
         }
         catch {
             $statusCode = Get-YahooResponseStatusCode -ErrorRecord $_
@@ -394,6 +652,17 @@ function ConvertTo-ItalianDouble {
     return $value
 }
 
+function ConvertTo-ItalianDecimal {
+    param([AllowNull()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return [decimal]0 }
+    $clean = $Text.Trim().Replace(".", "").Replace(",", ".")
+    $value = [decimal]0
+    if (-not [decimal]::TryParse($clean, [System.Globalization.NumberStyles]::Number, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) {
+        throw "Invalid Italian-formatted decimal: '$Text'."
+    }
+    return $value
+}
+
 function ConvertFrom-DirectaCsvLines {
     param(
         [Parameter(Mandatory = $true)]
@@ -416,17 +685,46 @@ function ConvertFrom-DirectaCsvLines {
     }
 
     $dataLines = @()
-    if ($headerIndex + 1 -lt $Lines.Count) {
-        $dataLines = @($Lines[($headerIndex + 1)..($Lines.Count - 1)] |
-            Where-Object { $_.Trim().Length -gt 0 })
+    $lineNumbers = [System.Collections.Generic.List[int]]::new()
+    for ($i = $headerIndex + 1; $i -lt $Lines.Count; $i++) {
+        if ($Lines[$i].Trim().Length -eq 0) { continue }
+        $dataLines += $Lines[$i]
+        $lineNumbers.Add($i + 1)
     }
     if ($dataLines.Count -eq 0) { return , @() }
 
     $transactions = @($dataLines | ConvertFrom-Csv -Delimiter ";" -Header $script:DirectaCsvHeaderFields)
-    if ($NormalizeDateSeparators) {
-        foreach ($transaction in $transactions) {
-            $transaction.DataOperazione = $transaction.DataOperazione -replace '/', '-'
-            $transaction.DataValuta = $transaction.DataValuta -replace '/', '-'
+    $row = -1
+    foreach ($transaction in $transactions) {
+        $row++
+        try {
+            if ($NormalizeDateSeparators) {
+                $transaction.DataOperazione = $transaction.DataOperazione -replace '/', '-'
+                $transaction.DataValuta = $transaction.DataValuta -replace '/', '-'
+            }
+            $date = [datetime]::MinValue
+            if (-not [datetime]::TryParseExact($transaction.DataOperazione, "dd-MM-yyyy", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$date)) {
+                throw "Invalid operation date '$($transaction.DataOperazione)' (expected dd-MM-yyyy)."
+            }
+            if ([string]::IsNullOrWhiteSpace($transaction.TipoOperazione)) {
+                throw "Missing operation type on $($transaction.DataOperazione)."
+            }
+            switch -Wildcard ($transaction.TipoOperazione) {
+                { $_ -in "Acquisto", "Vendita" } {
+                    if ([string]::IsNullOrWhiteSpace($transaction.Ticker) -or [string]::IsNullOrWhiteSpace($transaction.Quantita)) {
+                        throw "Trade on $($transaction.DataOperazione) requires a ticker and quantity."
+                    }
+                    if ((ConvertTo-ItalianDouble $transaction.Quantita) -le 0) { throw "Invalid trade quantity on $($transaction.DataOperazione)." }
+                }
+                { $_ -in "Acquisto", "Vendita", "Commissioni", "Rit. etf", "Conferimento con bonifico", "Prelievo bonifico" -or $_ -like "Bollo portafoglio titoli*" } {
+                    if ([string]::IsNullOrWhiteSpace($transaction.ImportoEuro)) { throw "Missing EUR amount on $($transaction.DataOperazione)." }
+                    $amount = ConvertTo-ItalianDouble $transaction.ImportoEuro
+                    if ([double]::IsNaN($amount) -or [double]::IsInfinity($amount)) { throw "Invalid EUR amount on $($transaction.DataOperazione)." }
+                }
+            }
+        }
+        catch {
+            throw "Line $($lineNumbers[$row]) of '$Path': $($_.Exception.Message)`nRow content: $($dataLines[$row])"
         }
     }
     return , $transactions
@@ -436,17 +734,80 @@ function Resolve-DirectaCsvPath {
     param(
         [string]$ConfiguredPath,
         [Parameter(Mandatory = $true)]
-        [string]$SearchDirectory
+        [string]$SearchDirectory,
+        [string]$AdditionalTransactionsPath
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ConfiguredPath)) { return $ConfiguredPath }
+    $defaultExtraPath = [System.IO.Path]::GetFullPath((Join-Path $SearchDirectory "movimentiAggiuntivi.csv"))
+    $excludedPath = if (-not [string]::IsNullOrWhiteSpace($AdditionalTransactionsPath)) {
+        [System.IO.Path]::GetFullPath($AdditionalTransactionsPath)
+    } else {
+        $defaultExtraPath
+    }
     $latestCsv = Get-ChildItem -Path $SearchDirectory -Filter "Movimenti*.csv" -File -ErrorAction Stop |
+    Where-Object {
+        -not [string]::Equals($_.FullName, $excludedPath, [System.StringComparison]::OrdinalIgnoreCase) -and
+        -not [string]::Equals($_.FullName, $defaultExtraPath, [System.StringComparison]::OrdinalIgnoreCase)
+    } |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
     if ($null -eq $latestCsv) {
         throw "No 'Movimenti*.csv' file found in '$SearchDirectory' and no configured CSV path was provided."
     }
     return $latestCsv.FullName
+}
+
+function Get-YahooTicker {
+    param([string]$Ticker, [string]$Suffix)
+    if ($Ticker -match '(\.[A-Za-z0-9]+|-[A-Za-z]{3})$' -or [string]::IsNullOrEmpty($Suffix)) { return $Ticker }
+    return "$Ticker$Suffix"
+}
+
+function Get-PortfolioPositions {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Transactions)
+
+    $datedTrades = [System.Collections.Generic.List[object]]::new()
+    $index = 0
+    foreach ($transaction in $Transactions) {
+        if ($transaction.TipoOperazione -ne "Acquisto" -and $transaction.TipoOperazione -ne "Vendita") { continue }
+        $date = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($transaction.DataOperazione, "dd-MM-yyyy", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$date)) {
+            throw "Invalid trade date '$($transaction.DataOperazione)' for '$($transaction.Ticker)'."
+        }
+        if ([string]::IsNullOrWhiteSpace($transaction.Ticker)) { throw "Trade on $($transaction.DataOperazione) has no ticker." }
+        $quantity = ConvertTo-ItalianDecimal $transaction.Quantita
+        if ($quantity -le 0) { throw "Trade for '$($transaction.Ticker)' on $($transaction.DataOperazione) has an invalid quantity." }
+        $amount = [math]::Abs((ConvertTo-ItalianDouble $transaction.ImportoEuro))
+        $datedTrades.Add([pscustomobject]@{ Transaction = $transaction; Date = $date; Index = $index; Quantity = $quantity; Amount = $amount })
+        $index++
+    }
+
+    $positions = @{}
+    foreach ($trade in ($datedTrades | Sort-Object Date, Index)) {
+        $ticker = $trade.Transaction.Ticker
+        if (-not $positions.ContainsKey($ticker)) {
+            $positions[$ticker] = @{ BoughtQty = [decimal]0; SoldQty = [decimal]0; Qty = [decimal]0; Cost = 0.0; RealizedGain = 0.0 }
+        }
+        $position = $positions[$ticker]
+        if ($trade.Transaction.TipoOperazione -eq "Acquisto") {
+            $position.BoughtQty += $trade.Quantity
+            $position.Qty += $trade.Quantity
+            $position.Cost += $trade.Amount
+        }
+        else {
+            if ($trade.Quantity -gt $position.Qty) {
+                throw "Sale of '$ticker' on $($trade.Transaction.DataOperazione) exceeds the reconstructed quantity; check transaction history and same-day order."
+            }
+            $soldCost = $position.Cost * ([double]$trade.Quantity / [double]$position.Qty)
+            $position.RealizedGain += $trade.Amount - $soldCost
+            $position.SoldQty += $trade.Quantity
+            $position.Qty -= $trade.Quantity
+            $position.Cost -= $soldCost
+            if ($position.Qty -eq 0) { $position.Cost = 0.0 }
+        }
+    }
+    return $positions
 }
 
 function Get-TransactionSummary {
@@ -568,6 +929,19 @@ function Add-PortfolioLogEntry {
     }
     $line = (@($Timestamp, "INFO") + @($Stats.Values)) -join "`t"
     Add-Content -LiteralPath $Path -Value $line -Encoding UTF8 -ErrorAction Stop
+}
+
+function Find-LastTimestampIndex {
+    param([long[]]$Timestamps, [long]$Target)
+    $low = 0
+    $high = $Timestamps.Count - 1
+    $result = -1
+    while ($low -le $high) {
+        $mid = $low + [int][math]::Floor(($high - $low) / 2)
+        if ($Timestamps[$mid] -le $Target) { $result = $mid; $low = $mid + 1 }
+        else { $high = $mid - 1 }
+    }
+    return $result
 }
 
 function Find-NearestSortedIndex {
@@ -769,7 +1143,7 @@ function Get-QtyHistory {
         if ([string]::IsNullOrWhiteSpace($transaction.Ticker)) { continue }
         $date = [datetime]::MinValue
         if (-not [datetime]::TryParseExact($transaction.DataOperazione, "dd-MM-yyyy", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$date)) { continue }
-        $quantity = ConvertTo-ItalianDouble $transaction.Quantita
+        $quantity = ConvertTo-ItalianDecimal $transaction.Quantita
         $delta = if ($transaction.TipoOperazione -eq "Acquisto") { $quantity } else { - $quantity }
         $parsed.Add([pscustomobject]@{ Ticker = $transaction.Ticker; Date = $date; Delta = $delta; Index = $transactionIndex })
         $transactionIndex++
@@ -778,7 +1152,7 @@ function Get-QtyHistory {
     $history = @{}
     $running = @{}
     foreach ($transaction in ($parsed | Sort-Object Date, Index)) {
-        if (-not $running.ContainsKey($transaction.Ticker)) { $running[$transaction.Ticker] = 0.0 }
+        if (-not $running.ContainsKey($transaction.Ticker)) { $running[$transaction.Ticker] = [decimal]0 }
         $running[$transaction.Ticker] += $transaction.Delta
         if (-not $history.ContainsKey($transaction.Ticker)) {
             $history[$transaction.Ticker] = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -821,7 +1195,7 @@ function Get-CashHistory {
         if ($hasExternalOnFirstDate.Count -eq 0) {
             $netFirstDayDelta = ($sameDayPoints | Measure-Object -Property Delta -Sum).Sum
             if ($netFirstDayDelta -lt 0) {
-                $sorted = @([pscustomobject]@{ DateUnix = $firstTimestamp; Delta = - $netFirstDayDelta; Type = "External"; Index = -1 }) + $sorted
+                $sorted = @([pscustomobject]@{ DateUnix = $firstTimestamp; Delta = - $netFirstDayDelta; Type = "External"; Index = -1; Inferred = $true }) + $sorted
             }
         }
     }
@@ -854,64 +1228,80 @@ function Get-HistoricalPortfolioValue {
     param($TargetUnix, $QtyHistory, $PriceSeriesByTicker, $TickerSuffix, $CashHistory)
 
     $total = 0.0
-    foreach ($fullTicker in $PriceSeriesByTicker.Keys) {
-        $rawTicker = if ($fullTicker.EndsWith($TickerSuffix)) {
-            $fullTicker.Substring(0, $fullTicker.Length - $TickerSuffix.Length)
-        }
-        else {
-            $fullTicker
-        }
+    foreach ($rawTicker in $QtyHistory.Keys) {
         $quantity = Get-QtyAtUnix $QtyHistory[$rawTicker] $TargetUnix
         if ($quantity -le 0) { continue }
+        $fullTicker = Get-YahooTicker -Ticker $rawTicker -Suffix $TickerSuffix
+        if (-not $PriceSeriesByTicker.ContainsKey($fullTicker)) { return $null }
         $series = $PriceSeriesByTicker[$fullTicker]
-        $index = Find-NearestSortedIndex -Timestamps $series.Timestamps -Target $TargetUnix
-        if ($index -lt 0 -or $index -ge $series.Closes.Count) { continue }
-        $total += [double]$series.Closes[$index] * $quantity
+        $index = Find-LastTimestampIndex -Timestamps $series.Timestamps -Target $TargetUnix
+        if ($index -lt 0 -or $index -ge $series.Closes.Count) { return $null }
+        $price = [double]$series.Closes[$index]
+        if ([double]::IsNaN($price) -or [double]::IsInfinity($price) -or $price -le 0) { return $null }
+        $total += $price * [double]$quantity
     }
     return ($total + (Get-CashBalanceAtUnix $TargetUnix $CashHistory))
+}
+
+function Get-PortfolioReturns {
+    param($Cashflows, $QtyHistory, $PriceSeriesByTicker, $TickerSuffix, $WindowStartUnix, $EndValue, $EndDate, $CashHistory, [bool]$Available = $true, [bool]$TwrrAvailable = $true)
+
+    $twrr = $null
+    $mwrr = $null
+    if ($Available) {
+        $external = @($Cashflows | Where-Object { $_.Type -ne "Cost" })
+        if ($TwrrAvailable) { $twrr = Get-TwrrRobust $external $QtyHistory $PriceSeriesByTicker $TickerSuffix $WindowStartUnix $EndValue $EndDate $CashHistory }
+        $mwrrFlows = $external + @([pscustomobject]@{ Date = $EndDate; Amount = $EndValue })
+        $mwrr = Get-XirrRobust $mwrrFlows
+    }
+    return [pscustomobject]@{ TWRR = $twrr; MWRR = $mwrr }
 }
 
 function Get-TwrrRobust {
     param($ExternalFlows, $QtyHistory, $PriceSeriesByTicker, $TickerSuffix, $WindowStartUnix, $EndValue, $EndDate, $CashHistory)
 
-    if (-not $PriceSeriesByTicker -or $PriceSeriesByTicker.Keys.Count -eq 0) {
-        Write-Warning "TWRR: skipped - no historical price series available for any traded ticker. Likely a failed/rate-limited Yahoo Finance download."
-        return $null
-    }
-
     if ($CashHistory -and $CashHistory.Count -gt 0 -and $CashHistory[0].DateUnix -gt $WindowStartUnix) {
         $WindowStartUnix = $CashHistory[0].DateUnix
     }
     $periodStartValue = Get-HistoricalPortfolioValue $WindowStartUnix $QtyHistory $PriceSeriesByTicker $TickerSuffix $CashHistory
-    if ($periodStartValue -le 0) {
-        Write-Warning "TWRR: skipped - reconstructed initial portfolio value is zero or negative ($periodStartValue)."
+    if ($null -eq $periodStartValue -or $periodStartValue -le 0) {
+        $startText = [DateTimeOffset]::FromUnixTimeSeconds([int64]$WindowStartUnix).LocalDateTime.ToString('dd/MM/yyyy')
+        $reason = if ($null -eq $periodStartValue) { "Historical prices are missing for the start date $startText." }
+        else { "The reconstructed portfolio value on the start date $startText is zero or negative ($periodStartValue)." }
+        Add-TwrrIssue $reason
         return $null
     }
     $periodStartDate = ([DateTimeOffset]::FromUnixTimeSeconds([int64]$WindowStartUnix)).LocalDateTime.Date
     $cumulativeFactor = 1.0
-    $sortedFlows = ConvertTo-PortfolioSideFlows -InvestorFlows $ExternalFlows
+    $sortedFlows = ConvertTo-PortfolioSideFlows -InvestorFlows @($ExternalFlows | Where-Object { $_.Type -ne "Cost" })
 
     foreach ($flow in $sortedFlows) {
         $flowUnix = (New-Object DateTimeOffset ($flow.Date)).ToUnixTimeSeconds()
-        if ($flowUnix -lt $WindowStartUnix) { continue }
-        $valueAtFlow = Get-HistoricalPortfolioValue $flowUnix $QtyHistory $PriceSeriesByTicker $TickerSuffix $CashHistory
+        if ($flowUnix -le $WindowStartUnix -or $flow.Date -gt $EndDate.Date) { continue }
+        $valueAtFlow = if ($flow.Date -eq $EndDate.Date) { $EndValue } else {
+            Get-HistoricalPortfolioValue $flowUnix $QtyHistory $PriceSeriesByTicker $TickerSuffix $CashHistory
+        }
+        if ($null -eq $valueAtFlow) {
+            Add-TwrrIssue "Historical prices are missing on $($flow.Date.ToString('dd/MM/yyyy')), the date of a deposit or withdrawal."
+            return $null
+        }
         $valueBeforeFlow = $valueAtFlow - $flow.Amount
         $ratio = if ($periodStartValue -ne 0) { $valueBeforeFlow / $periodStartValue } else { [double]::NaN }
         $cumulativeFactor *= $ratio
         $periodStartValue = $valueAtFlow
         if ($periodStartValue -le 0) {
-            Write-Warning "TWRR: skipped - sub-period value base hit zero/negative ($periodStartValue) after cash flows on $($flow.Date.ToString('dd/MM/yyyy')). Can't chain returns past a wipeout."
+            Add-TwrrIssue "After the deposits/withdrawals of $($flow.Date.ToString('dd/MM/yyyy')) the portfolio is worth zero or less ($periodStartValue), so returns before and after that day cannot be linked."
             return $null
         }
     }
 
     if ($periodStartValue -le 0) {
-        Write-Warning "TWRR: skipped - final sub-period value base is zero or negative ($periodStartValue)."
+        Add-TwrrIssue "The portfolio value after the last deposit/withdrawal is zero or negative ($periodStartValue)."
         return $null
     }
     $cumulativeFactor *= ($EndValue / $periodStartValue)
     if ($cumulativeFactor -le 0) {
-        Write-Warning "TWRR: skipped - cumulative return factor is zero or negative ($cumulativeFactor); current total value / last value base gave an invalid ratio."
+        Add-TwrrIssue "The current total value compared with the previous one gives an impossible (zero or negative) return factor: $cumulativeFactor."
         return $null
     }
     $totalDays = ($EndDate - $periodStartDate).TotalDays
@@ -919,10 +1309,311 @@ function Get-TwrrRobust {
     return ([math]::Pow($cumulativeFactor, 365.0 / $totalDays) - 1.0)
 }
 
+function Clear-DataIssues {
+    $script:dataIssues = [ordered]@{}
+}
+
+# Issues are keyed so that redraws (e.g. on resize) replace an entry instead of duplicating it.
+# The most severe entry decides the color of the on-screen hint and the icon in the window title.
+function Add-DataIssue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Key,
+        [ValidateSet("Error", "Warning", "Note")][string]$Severity = "Warning",
+        [Parameter(Mandatory = $true)][string]$Title,
+        [Parameter(Mandatory = $true)][string]$Cause,
+        [Parameter(Mandatory = $true)][string]$Effect,
+        [Parameter(Mandatory = $true)][string]$Fix,
+        [Parameter(Mandatory = $true)][string]$Example
+    )
+
+    if ($null -eq $script:dataIssues) { Clear-DataIssues }
+    $script:dataIssues[$Key] = [pscustomobject]@{
+        Severity = $Severity; Title = $Title; Cause = $Cause; Effect = $Effect; Fix = $Fix; Example = $Example
+    }
+}
+
+function Get-DataIssues {
+    if ($null -eq $script:dataIssues) { return }
+    foreach ($severity in "Error", "Warning", "Note") {
+        $script:dataIssues.Values | Where-Object { $_.Severity -eq $severity }
+    }
+}
+
+function Get-HighestIssueSeverity {
+    $first = @(Get-DataIssues) | Select-Object -First 1
+    if ($null -ne $first) { return $first.Severity }
+    return $null
+}
+
+function Get-SeverityStyle {
+    param([string]$Severity)
+    switch ($Severity) {
+        "Error" { return [pscustomobject]@{ Color = [ConsoleColor]::Red; Ansi = 91; Icon = [string][char]0x274C; Hint = "Press H to read errors" } }
+        "Warning" { return [pscustomobject]@{ Color = [ConsoleColor]::Yellow; Ansi = 93; Icon = [string][char]0x26A0; Hint = "Press H to read warnings" } }
+        "Note" { return [pscustomobject]@{ Color = [ConsoleColor]::Cyan; Ansi = 96; Icon = [string][char]0x2139; Hint = "Press H to read notes" } }
+    }
+}
+
+function Get-ReportHeader {
+    param([string]$Title, [int]$Width, [string]$Severity, [string]$Countdown)
+
+    $esc = [char]27
+    $style = Get-SeverityStyle $Severity
+    $hint = if ($style) { $style.Hint } else { "Press H to read help" }
+    $color = if ($style) { $style.Ansi } else { 90 }
+    $coloredHint = "${esc}[${color}m" + ($hint -replace ' H ', " ${esc}[97mH${esc}[${color}m ") + "${esc}[0m"
+    $prefix = ""
+    $status = if ($Countdown) { " ($Countdown)" } else { "" }
+    if ($Title.Length + $status.Length + 1 + $hint.Length -lt $Width) {
+        $prefix = "${esc}[97m${Title}${esc}[0m${esc}[90m${status}${esc}[0m "
+    }
+    elseif ($Title.Length + 1 + $hint.Length -lt $Width) {
+        $prefix = "${esc}[97m${Title}${esc}[0m "
+    }
+    return "$prefix$coloredHint"
+}
+
+# Asset table cells: a non-zero value below 0.01 would show as "0,00" or as a long decimal
+# (small crypto quantities) that breaks the column layout.
+function Format-TableCell {
+    param([double]$Value, [string]$Text)
+    $absolute = [math]::Abs($Value)
+    if ($absolute -gt 1e-9 -and $absolute -lt 0.01) { return "0,0~" }
+    return $Text
+}
+
+# Self-contained on purpose: its source is also injected into the help window process.
+function Write-IssueReport {
+    param([object[]]$Issues, [int]$Width = 100)
+
+    $textWidth = [math]::Max(40, [math]::Min($Width - 1, 100))
+    function Write-Block([string]$Label, [string]$Text, [string]$Color) {
+        Write-Host ""
+        Write-Host "  $Label" -ForegroundColor White
+        foreach ($line in ($Text -split "`r?`n")) {
+            $current = ""
+            foreach ($word in ($line -split ' ')) {
+                if ($current.Length -gt 0 -and ($current.Length + 1 + $word.Length) -gt ($textWidth - 6)) {
+                    Write-Host "      $current" -ForegroundColor $Color
+                    $current = $word
+                }
+                elseif ($current.Length -gt 0) { $current += " $word" }
+                else { $current = $word }
+            }
+            Write-Host "      $current" -ForegroundColor $Color
+        }
+    }
+
+    $number = 0
+    foreach ($issue in $Issues) {
+        $number++
+        $color = switch ($issue.Severity) { "Error" { "Red" } "Warning" { "Yellow" } default { "Cyan" } }
+        Write-Host ""
+        Write-Host ("=" * $textWidth) -ForegroundColor DarkGray
+        Write-Host " [$number/$($Issues.Count)] $($issue.Severity.ToUpper()): $($issue.Title)" -ForegroundColor $color
+        Write-Host ("=" * $textWidth) -ForegroundColor DarkGray
+        Write-Block "CAUSE" $issue.Cause "Gray"
+        Write-Block "EFFECT" $issue.Effect "Gray"
+        Write-Block "HOW TO FIX" $issue.Fix "Green"
+        # Examples are printed unwrapped so that CSV rows and settings can be copied as they are.
+        Write-Host ""
+        Write-Host "  EXAMPLE" -ForegroundColor White
+        foreach ($line in ($issue.Example -split "`r?`n")) { Write-Host "      $line" -ForegroundColor Cyan }
+    }
+    Write-Host ""
+}
+
+# Opens the explanation of all current issues in a new console window.
+# Returns $true when it had to use the current console instead, so the caller must redraw.
+function Show-IssueHelp {
+    param(
+        [scriptblock]$Launcher = {
+            param($FilePath, $Arguments)
+            Start-Process -FilePath $FilePath -ArgumentList $Arguments -ErrorAction Stop
+        }
+    )
+
+    $issues = @(Get-DataIssues)
+    $keyText = "`n KEYS`n`n    " + ($script:keyHelp -join "`n    ") + "`n"
+
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) {
+        $dataPath = Join-Path ([System.IO.Path]::GetTempPath()) ("pfpeek-help-" + [guid]::NewGuid().ToString("N") + ".json")
+        try {
+            ConvertTo-Json -InputObject $issues -Depth 3 | Set-Content -LiteralPath $dataPath -Encoding UTF8 -ErrorAction Stop
+            $viewer = "function Write-IssueReport {`n$(${function:Write-IssueReport})`n}`n" +
+                "`$dataPath = '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($dataPath))'`n" +
+                "`$keyText = '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($keyText))'`n" + @'
+$Host.UI.RawUI.WindowTitle = "pfpeek - help"
+$issues = Get-Content -LiteralPath $dataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+Remove-Item -LiteralPath $dataPath -Force -ErrorAction SilentlyContinue
+Write-IssueReport -Issues @($issues) -Width $Host.UI.RawUI.WindowSize.Width
+Write-Host $keyText
+Write-Host "Scroll up to read everything. Press Enter or Esc to close this window." -ForegroundColor White
+try { [Console]::SetWindowPosition(0, 0) } catch { }
+do { $key = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown").VirtualKeyCode } until ($key -in 13, 27)
+'@
+            $hostPath = (Get-Process -Id $PID).Path
+            if ([System.IO.Path]::GetFileNameWithoutExtension($hostPath) -notin "powershell", "pwsh") { $hostPath = "powershell.exe" }
+            $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($viewer))
+            & $Launcher $hostPath @("-NoLogo", "-NoProfile", "-EncodedCommand", $encoded)
+            return $false
+        }
+        catch {
+            Remove-Item -LiteralPath $dataPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Clear-Host
+    Write-IssueReport -Issues $issues -Width $Host.UI.RawUI.WindowSize.Width
+    Write-Host $keyText
+    Write-Host "Press any key to go back to the report." -ForegroundColor White
+    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
+    return $true
+}
+
+function Get-AppTitle {
+    param(
+        [double]$DayChange,
+        [double]$DayChangePct,
+        [bool]$ShowValues,
+        [string]$Severity,
+        [datetime]$Updated
+    )
+
+    # Round first so that a tiny move is shown as flat; adding 0.0 turns "-0,00" into "0,00".
+    $pct = [math]::Round($DayChangePct, 2) + 0.0
+    $dot = if ($pct -gt 0) { 0x1F7E2 } elseif ($pct -lt 0) { 0x1F534 } else { 0x26AA }
+    $sign = if ($pct -gt 0) { "+" } else { "" }
+    $title = "pfpeek $([char]::ConvertFromUtf32($dot)) $sign$(Format-NumberLocalized $pct 2)%"
+    if ($ShowValues) {
+        $change = [math]::Round($DayChange, 2) + 0.0
+        $changeSign = if ($change -gt 0) { "+" } else { "" }
+        $title += " ($changeSign$(Format-NumberLocalized $change 2) EUR)"
+    }
+    $title += " @ $($Updated.ToString('HH:mm'))"
+    if ($Severity) { $title += " $((Get-SeverityStyle $Severity).Icon)" }
+    return $title
+}
+
+function Set-AppTitle {
+    param([string]$Title)
+    try { $Host.UI.RawUI.WindowTitle = $Title }
+    catch { Write-Verbose "This host does not allow changing the window title: $_" }
+}
+
+function Read-ConsoleCommand {
+    $command = $null
+    try {
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true).Key
+            $mapped = switch ([string]$key) {
+                "Escape" { "Exit" }
+                "H" { "Help" }
+                "R" { "Refresh" }
+                "P" { "Period" }
+                "S" { "Sort" }
+                "M" { "Mask" }
+                "A" { "Allocation" }
+                "B" { "Benchmark" }
+                "C" { "Contribution" }
+                "E" { "Export" }
+            }
+            if ($mapped -and $command -ne "Exit") { $command = $mapped }
+        }
+    }
+    catch { return $null } # redirected input or a host without keyboard access
+    return $command
+}
+
+function Set-ClassicProgressView {
+    if ($PSVersionTable.PSVersion.Major -lt 7 -and $PSStyle -and $PSStyle.Progress) {
+        $script:originalProgressView = $PSStyle.Progress.View
+        $PSStyle.Progress.View = "Classic"
+    }
+}
+
+function Restore-ProgressView {
+    if ($null -ne $script:originalProgressView) { $PSStyle.Progress.View = $script:originalProgressView }
+}
+
+# Blocking problem: explain it, wait for a key and stop.
+function Stop-WithIssue {
+    param([string]$Title, [string]$Cause, [string]$Fix, [string]$Example, [string]$Effect = "pfpeek cannot continue and will close.")
+
+    $width = 100
+    try { $width = $Host.UI.RawUI.WindowSize.Width } catch { }
+    Write-IssueReport -Width $width -Issues @([pscustomobject]@{
+            Severity = "Error"; Title = $Title; Cause = $Cause; Effect = $Effect; Fix = $Fix; Example = $Example
+        })
+    if (-not $script:batchMode) {
+        Write-Host "Press any key to exit." -ForegroundColor White
+        try { $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown") } catch { }
+    }
+    Restore-ProgressView
+    exit 1
+}
+
+# Explains why the transaction history is not good enough to compute TWRR/MWRR.
+function Add-TransactionHistoryIssues {
+    param($CashHistory, [object[]]$UnsupportedOperations, [string]$ExtraCsvPath)
+
+    $italian = [System.Globalization.CultureInfo]::GetCultureInfo("it-IT")
+    $extraName = if ($ExtraCsvPath) { Split-Path $ExtraCsvPath -Leaf } else { "movimentiAggiuntivi.csv" }
+    $effect = "TWRR and MWRR are shown as N/A. Positions, P/L and charts are not affected."
+
+    $inferred = @($CashHistory | Where-Object { $_.Inferred })
+    if ($inferred.Count -gt 0) {
+        $date = [DateTimeOffset]::FromUnixTimeSeconds([int64]$inferred[0].DateUnix).LocalDateTime
+        $amount = $inferred[0].Delta.ToString("0.00", $italian)
+        Add-DataIssue -Key "inferred-funding" -Severity Error `
+            -Title "The initial deposit is missing from your transactions" `
+            -Cause "The first day in your CSV files ($($date.ToString('dd/MM/yyyy'))) spends EUR $amount, but no deposit ('Conferimento con bonifico') is recorded on or before that day. The Directa export probably does not go back to when you first funded the account." `
+            -Effect $effect `
+            -Fix "Add the missing bank transfer(s) to $extraName, using the real date and amount (on or before $($date.ToString('dd/MM/yyyy'))). pfpeek reads the file again at the next refresh." `
+            -Example "Add this line to $extraName (at least EUR $amount):`n$($date.ToString('dd-MM-yyyy'));$($date.ToString('dd-MM-yyyy'));Conferimento con bonifico;;;;Initial deposit;;$amount;;EUR;"
+    }
+
+    for ($i = 0; $i -lt @($CashHistory).Count; $i++) {
+        $point = $CashHistory[$i]
+        if (($i -eq @($CashHistory).Count - 1 -or $CashHistory[$i + 1].DateUnix -ne $point.DateUnix) -and $point.Balance -lt -0.01) {
+            $date = [DateTimeOffset]::FromUnixTimeSeconds([int64]$point.DateUnix).LocalDateTime
+            $shortfall = (-$point.Balance).ToString("0.00", $italian)
+            Add-DataIssue -Key "negative-cash" -Severity Error `
+                -Title "Your transactions spend more money than was deposited" `
+                -Cause "At the end of $($date.ToString('dd/MM/yyyy')) the reconstructed cash balance is EUR -$shortfall (first day below zero). A deposit or a sale is probably missing, or a purchase appears twice." `
+                -Effect $effect `
+                -Fix "Compare the movements up to $($date.ToString('dd/MM/yyyy')) with your Directa statement. Add the missing ones to $extraName, or remove the duplicated ones." `
+                -Example "If a deposit is missing, add to ${extraName}:`n$($date.ToString('dd-MM-yyyy'));$($date.ToString('dd-MM-yyyy'));Conferimento con bonifico;;;;Missing deposit;;$shortfall;;EUR;"
+            break
+        }
+    }
+
+    $unsupported = @($UnsupportedOperations | Where-Object { $null -ne $_ })
+    if ($unsupported.Count -gt 0) {
+        $rows = @($unsupported | Select-Object -First 10 | ForEach-Object { "- $($_.DataOperazione): '$($_.TipoOperazione)', EUR $($_.ImportoEuro)" })
+        if ($unsupported.Count -gt 10) { $rows += "- ... and $($unsupported.Count - 10) more" }
+        Add-DataIssue -Key "unsupported-operations" -Severity Error `
+            -Title "Some CSV rows have an operation type that pfpeek does not know" `
+            -Cause "These rows are ignored because their 'Tipo operazione' is not supported:`n$($rows -join "`n")" `
+            -Effect $effect `
+            -Fix "If a row is equivalent to a supported type, change its 'Tipo operazione' in the CSV. Supported types: Acquisto, Vendita, Commissioni, Rit. etf, Bollo portafoglio titoli, Conferimento con bonifico, Prelievo bonifico." `
+            -Example "A money transfer to your bank account must be written as:`n01-02-2025;03-02-2025;Prelievo bonifico;;;;Transfer to bank;;-500,00;;EUR;"
+    }
+}
+
+function Add-TwrrIssue {
+    param([string]$Reason)
+    Add-DataIssue -Key "twrr-calculation" -Title "TWRR could not be calculated" -Cause $Reason `
+        -Effect "TWRR is shown as N/A. The other values are not affected." `
+        -Fix "Check that all deposits, withdrawals and trades around the indicated date are in your CSV files, with correct dates and amounts. If historical prices are missing, wait for the next refresh." `
+        -Example "A deposit row in movimentiAggiuntivi.csv:`n03-08-2024;03-08-2024;Conferimento con bonifico;;;;Deposit;;1000,00;;EUR;"
+}
+
 function Set-RefreshCountdownDisplay {
     param(
         [datetime]$Deadline,
-        [switch]$Clear
+        [switch]$Clear,
+        [scriptblock]$CursorWriter
     )
 
     $title = if (-not [string]::IsNullOrEmpty($script:renderedTitle)) {
@@ -941,18 +1632,21 @@ function Set-RefreshCountdownDisplay {
     }
 
     try {
+        if ($null -ne $CursorWriter) {
+            & $CursorWriter
+            return
+        }
         $rawUi = $Host.UI.RawUI
         $windowSize = $rawUi.WindowSize
         $windowPosition = $rawUi.WindowPosition
         $cursorPosition = $rawUi.CursorPosition
-        $status = if ($Clear) { "" } else { " ($text)" }
-        $lineLength = $title.Length + $status.Length
-        $paddingLength = [math]::Max(0, $windowSize.Width - $lineLength)
+        $severity = Get-HighestIssueSeverity
+        $header = Get-ReportHeader -Title $title -Width $windowSize.Width -Severity $severity -Countdown $text
+        $paddingLength = [math]::Max(0, $windowSize.Width - 1 - (Get-VisibleLength $header))
         $x = $windowPosition.X
         $y = $windowPosition.Y
         $rawUi.CursorPosition = New-Object System.Management.Automation.Host.Coordinates($x, $y)
-        Write-Host $title -ForegroundColor White -NoNewline
-        if (-not $Clear) { Write-Host $status -ForegroundColor DarkGray -NoNewline }
+        Write-Host $header -NoNewline
         Write-Host (" " * $paddingLength) -NoNewline
         $rawUi.CursorPosition = $cursorPosition
     }
@@ -968,12 +1662,15 @@ function Set-RefreshCountdownDisplay {
             $totalSeconds = $refreshCountdown * 60
             $remainingSeconds = [math]::Max(0, [int][math]::Ceiling(($Deadline - (Get-Date)).TotalSeconds))
             $percent = [int](100 * ($totalSeconds - $remainingSeconds) / $totalSeconds)
+            $severity = Get-HighestIssueSeverity
+            if ($severity) { $text += " - $((Get-SeverityStyle $severity).Hint)" }
             Write-Progress -Id 2 -Activity "Waiting for next refresh" -Status $text -PercentComplete $percent
         }
     }
 }
 
 function Get-ConsoleDimensions {
+    if ($script:fixedDimensions) { return $script:fixedDimensions }
     try {
         $size = $Host.UI.RawUI.WindowSize
         if ($size.Width -gt 0 -and $size.Height -gt 0) {
@@ -993,7 +1690,10 @@ function Wait-ForRefresh {
     param(
         [datetime]$Deadline,
         [scriptblock]$OnResize,
-        [scriptblock]$DimensionProvider = { Get-ConsoleDimensions }
+        [scriptblock]$DimensionProvider = { Get-ConsoleDimensions },
+        [scriptblock]$KeyProvider = { Read-ConsoleCommand },
+        [scriptblock]$OnHelp = { Show-IssueHelp },
+        [scriptblock]$OnCommand = { param($Command) Invoke-ViewCommand $Command }
     )
 
     $lastObservedSize = if ($script:lastRenderedConsoleWidth -gt 0 -and $script:lastRenderedConsoleHeight -gt 0) {
@@ -1021,7 +1721,7 @@ function Wait-ForRefresh {
                 if ($currentSize.Width -ge $minWidth) {
                     $script:isResizeRedraw = $true
                     try {
-                        & $OnResize
+                        & $OnResize | Out-Host
                     }
                     finally {
                         $script:isResizeRedraw = $false
@@ -1031,9 +1731,31 @@ function Wait-ForRefresh {
             $lastObservedSize = & $DimensionProvider
         }
         Set-RefreshCountdownDisplay -Deadline $Deadline
-        Start-Sleep -Seconds 1
+        # Poll the keyboard several times per countdown tick so H and Esc react promptly.
+        for ($tick = 0; $tick -lt 5 -and (Get-Date) -lt $Deadline; $tick++) {
+            $command = & $KeyProvider
+            $redraw = $false
+            if ($command -eq "Help") { $redraw = [bool](& $OnHelp) }
+            elseif ($command) {
+                $action = & $OnCommand $command
+                if ($action -eq "Exit" -or $action -eq "Refresh") {
+                    Set-RefreshCountdownDisplay -Clear
+                    return ($action -eq "Exit")
+                }
+                $redraw = $action -eq "Redraw"
+            }
+            if ($redraw -and $null -ne $OnResize) {
+                Clear-Host
+                $script:isResizeRedraw = $true
+                try { & $OnResize | Out-Host }
+                finally { $script:isResizeRedraw = $false }
+                Set-RefreshCountdownDisplay -Deadline $Deadline
+            }
+            Start-Sleep -Milliseconds 200
+        }
     }
     Set-RefreshCountdownDisplay -Clear
+    return $false
 }
 
 function Show-ConsoleSizeWarning {
@@ -1085,11 +1807,683 @@ function Show-ConsoleSizeWarning {
             $rawUi.CursorPosition = New-Object System.Management.Automation.Host.Coordinates($promptX, ($windowPosition.Y + $firstRow + 2))
             Write-Host $prompt -ForegroundColor DarkGray -NoNewline
         }
+        if ((Read-ConsoleCommand) -eq "Exit") {
+            Clear-Host
+            exit
+        }
         Start-Sleep -Seconds 1
     }
 }
 
+# --- CONFIGURATION FILE ------------------------------------------------------
+
+$script:assetCategories = "EQTY", "BOND", "MMKT", "COMM", "CRYP"
+
+# Reads pfpeek.config.json. Problems that make the file unusable throw; a wrong optional section
+# (targets, benchmark) or an unknown key is reported in Warnings and ignored.
+function Import-PfPeekConfig {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $json = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $json -or $json -isnot [System.Management.Automation.PSCustomObject]) { throw "The file must contain a JSON object: { ... }" }
+    $baseDirectory = Split-Path -Parent ([System.IO.Path]::GetFullPath($Path))
+    $settings = @{}
+    $warnings = [System.Collections.Generic.List[string]]::new()
+
+    foreach ($property in $json.PSObject.Properties) {
+        $name = $property.Name
+        $value = $property.Value
+        if ($name.StartsWith("_") -or $null -eq $value) { continue }
+        switch ($name) {
+            { $_ -in "csvPath", "manualTransactionsCsv", "logFolder", "exportFolder" } {
+                if (-not [string]::IsNullOrWhiteSpace([string]$value)) {
+                    $expanded = [Environment]::ExpandEnvironmentVariables([string]$value)
+                    if (-not [System.IO.Path]::IsPathRooted($expanded)) { $expanded = Join-Path $baseDirectory $expanded }
+                    $settings[$name] = $expanded
+                }
+            }
+            { $_ -in "tickerSuffix", "startDate" } { $settings[$name] = [string]$value }
+            { $_ -in "useCsvPortfolio", "showValuesInTitle", "hideAmounts" } {
+                if ($value -isnot [bool]) { throw "'$name' must be true or false (without quotes)." }
+                $settings[$name] = $value
+            }
+            "refreshMinutes" {
+                $minutes = 0
+                if (-not [int]::TryParse([string]$value, [ref]$minutes) -or $minutes -lt 1) { throw "'refreshMinutes' must be a positive whole number." }
+                $settings[$name] = $minutes
+            }
+            { $_ -in "tolerancePoints", "contribution" } {
+                $number = 0.0
+                if (-not [double]::TryParse([string]$value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or $number -lt 0) {
+                    throw "'$name' must be a number not below zero."
+                }
+                $settings[$name] = $number
+            }
+            "assetsSorting" { $settings[$name] = [string[]]@($value) }
+            "manualAssets" {
+                $settings[$name] = @(@($value) | ForEach-Object { @{ Ticker = [string]$_.ticker; AvgCost = $_.avgCost; Qty = $_.qty } })
+            }
+            "targets" {
+                try { $settings[$name] = ConvertTo-TargetTable -Value $value }
+                catch { $warnings.Add("'targets' is ignored: $($_.Exception.Message)") }
+            }
+            "benchmark" {
+                try { $settings[$name] = ConvertTo-BenchmarkWeights -Value $value }
+                catch { $warnings.Add("'benchmark' is ignored: $($_.Exception.Message)") }
+            }
+            default { $warnings.Add("'$name' is not a known setting.") }
+        }
+    }
+    return [pscustomobject]@{ Settings = $settings; Warnings = $warnings.ToArray() }
+}
+
+# Turns { "name": percentage } into an ordered table, requiring a total of 100.
+function ConvertTo-PercentTable {
+    param($Value)
+
+    if ($Value -isnot [System.Management.Automation.PSCustomObject]) { throw "it must be an object such as { `"EQTY`": 80, `"MMKT`": 20 }." }
+    $table = [ordered]@{}
+    $total = 0.0
+    foreach ($property in $Value.PSObject.Properties) {
+        $percent = 0.0
+        if (-not [double]::TryParse([string]$property.Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$percent) -or $percent -lt 0) {
+            throw "the percentage of '$($property.Name)' is not a valid number."
+        }
+        $table[$property.Name] = $percent
+        $total += $percent
+    }
+    if ($table.Count -eq 0 -or [math]::Abs($total - 100) -gt 0.01) { throw "the percentages add up to $total instead of 100." }
+    return $table
+}
+
+function ConvertTo-TargetTable {
+    param($Value)
+
+    $table = ConvertTo-PercentTable -Value $Value
+    $categoryCount = @($table.Keys | Where-Object { $_ -in $script:assetCategories }).Count
+    if ($categoryCount -ne 0 -and $categoryCount -ne $table.Count) {
+        throw "use either categories ($($script:assetCategories -join ', ')) or tickers, not both."
+    }
+    return $table
+}
+
+function ConvertTo-BenchmarkWeights {
+    param($Value)
+
+    if ($Value -is [string]) {
+        if ([string]::IsNullOrWhiteSpace($Value)) { return [ordered]@{} }
+        return [ordered]@{ $Value.Trim() = 100.0 }
+    }
+    return ConvertTo-PercentTable -Value $Value
+}
+
+# --- ALLOCATION --------------------------------------------------------------
+
+# Holdings: objects with Ticker, Category, Value and Price. Trade > 0 means buy, < 0 means sell.
+function Get-AllocationPlan {
+    param(
+        [object[]]$Holdings,
+        [System.Collections.IDictionary]$Targets,
+        [double]$Tolerance = 2,
+        [double]$Contribution = 0
+    )
+
+    $total = 0.0
+    foreach ($holding in $Holdings) { $total += [double]$holding.Value }
+    $hasTargets = $null -ne $Targets -and $Targets.Count -gt 0
+    $byTicker = $hasTargets -and @($Targets.Keys | Where-Object { $_ -notin $script:assetCategories }).Count -gt 0
+    $property = if ($byTicker) { "Ticker" } else { "Category" }
+
+    $keys = [System.Collections.Generic.List[string]]::new()
+    if ($hasTargets) { foreach ($key in $Targets.Keys) { $keys.Add($key) } }
+    foreach ($holding in $Holdings) { if (@($keys) -notcontains $holding.$property) { $keys.Add($holding.$property) } }
+
+    $rows = foreach ($key in $keys) {
+        $members = @($Holdings | Where-Object { $_.$property -eq $key })
+        $value = 0.0
+        foreach ($member in $members) { $value += [double]$member.Value }
+        $current = if ($total -gt 0) { $value / $total * 100 } else { 0.0 }
+        $target = if (-not $hasTargets) { $null } elseif (@($Targets.Keys) -contains $key) { [double]$Targets[$key] } else { 0.0 }
+        $drift = if ($hasTargets) { $current - $target } else { $null }
+        $trade = 0.0
+        if ($hasTargets -and [math]::Abs($drift) -gt $Tolerance) { $trade = $target / 100 * $total - $value }
+        $units = $null
+        if ($trade -ne 0 -and $members.Count -eq 1 -and [double]$members[0].Price -gt 0) {
+            $units = $trade / [double]$members[0].Price
+            # Exchange-traded assets are bought in whole units; crypto (e.g. BTC-USD) is not.
+            $units = if ($members[0].Ticker -match '-[A-Z]{3}$') { [math]::Round($units, 6) } else { [math]::Truncate($units) }
+        }
+        [pscustomobject]@{
+            Key = $key; Value = $value; CurrentPct = $current; TargetPct = $target; Drift = $drift
+            Trade = $trade; Units = $units; BuyOnly = 0.0
+        }
+    }
+    $rows = @($rows)
+
+    $minimumContribution = $null
+    if ($hasTargets -and $total -gt 0) {
+        $minimumContribution = 0.0
+        foreach ($row in $rows) {
+            if ($row.Value -le 0) { continue }
+            if ($row.TargetPct -le 0) { $minimumContribution = $null; break }
+            $minimumContribution = [math]::Max($minimumContribution, $row.Value / ($row.TargetPct / 100) - $total)
+        }
+        if ($Contribution -gt 0) {
+            $deficits = @($rows | ForEach-Object { [math]::Max(0, $_.TargetPct / 100 * ($total + $Contribution) - $_.Value) })
+            $deficitTotal = ($deficits | Measure-Object -Sum).Sum
+            for ($i = 0; $i -lt $rows.Count; $i++) {
+                if ($deficitTotal -gt 0) { $rows[$i].BuyOnly = $Contribution * $deficits[$i] / $deficitTotal }
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Mode = $property; HasTargets = $hasTargets; Total = $total; Rows = $rows; MinimumContribution = $minimumContribution
+    }
+}
+
+# --- BENCHMARK ---------------------------------------------------------------
+
+# Builds one index (starting at 100) from several price series, rebalanced to the weights every day.
+function Get-BenchmarkIndex {
+    param(
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Series,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Weights
+    )
+
+    $pricesByTicker = @{}
+    $days = @{}
+    foreach ($ticker in $Weights.Keys) {
+        $prices = @{}
+        for ($i = 0; $i -lt $Series[$ticker].Timestamps.Count; $i++) {
+            $price = [double]$Series[$ticker].Closes[$i]
+            if ([double]::IsNaN($price) -or $price -le 0) { continue }
+            $day = [DateTimeOffset]::FromUnixTimeSeconds([long]$Series[$ticker].Timestamps[$i]).LocalDateTime.Date
+            $prices[$day] = $price
+            $days[$day] = $true
+        }
+        $pricesByTicker[$ticker] = $prices
+    }
+
+    $timestamps = [System.Collections.Generic.List[long]]::new()
+    $levels = [System.Collections.Generic.List[double]]::new()
+    $latest = @{}
+    $previous = $null
+    $level = 100.0
+    foreach ($day in ($days.Keys | Sort-Object)) {
+        foreach ($ticker in $Weights.Keys) {
+            if ($pricesByTicker[$ticker].ContainsKey($day)) { $latest[$ticker] = $pricesByTicker[$ticker][$day] }
+        }
+        if ($latest.Count -lt $Weights.Count) { continue }
+        if ($null -ne $previous) {
+            $change = 0.0
+            foreach ($ticker in $Weights.Keys) { $change += [double]$Weights[$ticker] / 100 * ($latest[$ticker] / $previous[$ticker] - 1) }
+            $level *= 1 + $change
+        }
+        $previous = $latest.Clone()
+        # 09:00, so that a lookup at midnight returns the previous close, as for the portfolio.
+        $timestamps.Add(([DateTimeOffset]($day.AddHours(9))).ToUnixTimeSeconds())
+        $levels.Add($level)
+    }
+    return [pscustomobject]@{ Timestamps = $timestamps.ToArray(); Levels = $levels.ToArray() }
+}
+
+function Get-PeriodStart {
+    param([string]$Period, [datetime]$Today)
+    switch ($Period) {
+        "1M" { return $Today.AddMonths(-1) }
+        "6M" { return $Today.AddMonths(-6) }
+        "YTD" { return (New-Object DateTime $Today.Year, 1, 1) }
+        "1Y" { return $Today.AddYears(-1) }
+    }
+    return $null
+}
+
+# First index of the chart for a period: the last point before the start, so the change covers it all.
+function Get-PeriodStartIndex {
+    param([long[]]$Timestamps, [string]$Period, [datetime]$Today)
+
+    $start = Get-PeriodStart -Period $Period -Today $Today
+    if ($null -eq $start -or $Timestamps.Count -lt 2) { return 0 }
+    $index = Find-LastTimestampIndex -Timestamps $Timestamps -Target (([DateTimeOffset]$start).ToUnixTimeSeconds())
+    return [math]::Max(0, [math]::Min($index, $Timestamps.Count - 2))
+}
+
+# Portfolio TWRR (not annualized) against the benchmark over the same days.
+function Get-BenchmarkPeriods {
+    param($Index, $Cashflows, $QtyHistory, $PriceSeriesByTicker, $TickerSuffix, $CashHistory, [double]$EndValue, [datetime]$EndDate, [bool]$Available = $true)
+
+    if (-not $CashHistory -or $CashHistory.Count -eq 0 -or $Index.Levels.Count -eq 0) { return }
+    $firstUnix = [long]$CashHistory[0].DateUnix
+    $external = @($Cashflows | Where-Object { $_.Type -ne "Cost" })
+    # A period that cannot be computed is just shown as N/A, without adding a new issue.
+    $savedIssues = $script:dataIssues
+    foreach ($period in "1M", "6M", "YTD", "1Y", "All") {
+        $start = Get-PeriodStart -Period $period -Today $EndDate
+        $startUnix = if ($null -eq $start) { $firstUnix } else { [math]::Max($firstUnix, ([DateTimeOffset]$start).ToUnixTimeSeconds()) }
+        $startDate = [DateTimeOffset]::FromUnixTimeSeconds($startUnix).LocalDateTime.Date
+        $portfolioReturn = $null
+        if ($Available) {
+            $script:dataIssues = [ordered]@{}
+            $annual = Get-TwrrRobust $external $QtyHistory $PriceSeriesByTicker $TickerSuffix $startUnix $EndValue $EndDate $CashHistory
+            $days = ($EndDate - $startDate).TotalDays
+            if ($null -ne $annual) {
+                $portfolioReturn = if ($days -gt 0) { [math]::Pow(1 + $annual, $days / 365.0) - 1 } else { $annual }
+            }
+        }
+        $benchmarkReturn = $null
+        $startIndex = Find-LastTimestampIndex -Timestamps $Index.Timestamps -Target $startUnix
+        if ($startIndex -ge 0) { $benchmarkReturn = $Index.Levels[$Index.Levels.Count - 1] / $Index.Levels[$startIndex] - 1 }
+        [pscustomobject]@{ Period = $period; From = $startDate; Portfolio = $portfolioReturn; Benchmark = $benchmarkReturn }
+    }
+    $script:dataIssues = $savedIssues
+}
+
+# What the same deposits and withdrawals would be worth today if invested in the benchmark.
+function Get-BenchmarkSameFlows {
+    param($Index, $Cashflows, [datetime]$EndDate)
+
+    $external = @($Cashflows | Where-Object { $_.Type -ne "Cost" })
+    if ($external.Count -eq 0 -or $Index.Levels.Count -eq 0) { return $null }
+    $units = 0.0
+    foreach ($flow in $external) {
+        $flowUnix = ([DateTimeOffset]($flow.Date.Date.AddHours(23))).ToUnixTimeSeconds()
+        $i = Find-LastTimestampIndex -Timestamps $Index.Timestamps -Target $flowUnix
+        if ($i -lt 0) { return $null }
+        $units += - [double]$flow.Amount / $Index.Levels[$i]
+    }
+    $value = $units * $Index.Levels[$Index.Levels.Count - 1]
+    $mwrr = Get-XirrRobust -Cashflows ($external + @([pscustomobject]@{ Date = $EndDate; Amount = $value }))
+    return [pscustomobject]@{ Value = $value; MWRR = $mwrr }
+}
+
+# Daily EUR prices of one benchmark component (adjusted close, so that dividends are included).
+function Get-YahooEuroDailySeries {
+    param([string]$Ticker, [long]$StartUnix, [long]$NowUnix, $WebSession)
+
+    $url = "https://query2.finance.yahoo.com/v8/finance/chart/$([uri]::EscapeDataString($Ticker))?period1=$StartUnix&period2=$NowUnix&interval=1d"
+    $response = Invoke-YahooRequestWithRetry -CacheUrl $url -Request {
+        Invoke-RestMethod -Uri $url -WebSession $WebSession -Method Get -TimeoutSec 10 -ErrorAction Stop
+    }
+    $result = $response.chart.result[0]
+    $closes = $result.indicators.adjclose[0].adjclose
+    if ($null -eq $closes) { $closes = $result.indicators.quote[0].close }
+    $times = [System.Collections.Generic.List[long]]::new()
+    $prices = [System.Collections.Generic.List[double]]::new()
+    for ($i = 0; $i -lt @($result.timestamp).Count; $i++) {
+        if ($null -eq $closes[$i] -or [double]$closes[$i] -le 0) { continue }
+        $times.Add([long]$result.timestamp[$i])
+        $prices.Add([double]$closes[$i])
+    }
+    if ($times.Count -lt 2) { throw "No price history for $Ticker." }
+    $rate = Get-YahooEuroExchangeRate -Currency $result.meta.currency -StartUnix $StartUnix -NowUnix $NowUnix -WebSession $WebSession
+    return @{ Timestamps = $times.ToArray(); Closes = (Convert-HistoryToEuro -Timestamps $times.ToArray() -Prices $prices.ToArray() -ExchangeRate $rate) }
+}
+
+# --- EXPORT ------------------------------------------------------------------
+
+function Export-PfPeekSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]$Snapshot,
+        [Parameter(Mandatory = $true)][ValidateSet("csv", "json")][string]$Format,
+        [Parameter(Mandatory = $true)][string]$Directory
+    )
+
+    if (-not (Test-Path -LiteralPath $Directory)) { [void][System.IO.Directory]::CreateDirectory($Directory) }
+    $path = Join-Path ([System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $Directory).ProviderPath)) "pfpeek-export-$($Snapshot.Timestamp.ToString('yyyyMMdd-HHmmss')).$Format"
+    $timestamp = $Snapshot.Timestamp.ToString('yyyy-MM-dd HH:mm:ss')
+
+    if ($Format -eq "json") {
+        $copy = $Snapshot | Select-Object *
+        $copy.Timestamp = $timestamp
+        $content = ConvertTo-Json -InputObject $copy -Depth 5
+    }
+    else {
+        # ";" and decimal comma, like the Directa export, so that an Italian Excel opens it directly.
+        $italian = [System.Globalization.CultureInfo]::GetCultureInfo("it-IT")
+        $number = { param($v) if ($null -eq $v) { "" } else { ([double]$v).ToString("0.########", $italian) } }
+        $columns = "Ticker", "Name", "Category", "Quantity", "AvgCost", "Price", "Currency", "Value", "WeightPct", "Cost", "PL", "PLPct", "DayChange", "DayChangePct", "Stale"
+        $totals = $Snapshot.Totals
+        $rows = @($Snapshot.Positions) + @([pscustomobject]@{
+                Ticker = "TOTAL"; Value = $totals.Value; WeightPct = 100; Cost = $totals.Cost; PL = $totals.PL; PLPct = $totals.PLPct
+                DayChange = $totals.DayChange; DayChangePct = $totals.DayChangePct
+            })
+        $table = foreach ($row in $rows) {
+            $record = [ordered]@{ Timestamp = $timestamp }
+            foreach ($column in $columns) {
+                $cell = $row.$column
+                $record[$column] = if ($cell -is [string] -or $cell -is [bool]) { [string]$cell } else { & $number $cell }
+            }
+            $isTotal = $row.Ticker -eq "TOTAL"
+            $record.TWRRPct = if ($isTotal) { & $number $totals.TWRRPct } else { "" }
+            $record.MWRRPct = if ($isTotal) { & $number $totals.MWRRPct } else { "" }
+            $record.Issues = if ($isTotal) { @($Snapshot.Issues | Where-Object { $_.Severity -ne "Note" } | ForEach-Object { "$($_.Severity): $($_.Title)" }) -join " | " } else { "" }
+            [pscustomobject]$record
+        }
+        $content = ($table | ConvertTo-Csv -Delimiter ";" -NoTypeInformation) -join "`r`n"
+    }
+    [System.IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding($true)))
+    return $path
+}
+
+# --- INTERACTIVE COMMANDS ----------------------------------------------------
+
+$script:periodNames = "All", "1Y", "YTD", "6M", "1M"
+$script:sortNames = "Default", "Value", "P/L %", "Day %"
+
+function Reset-ViewState {
+    $script:viewMode = "Report"
+    $script:periodIndex = 0
+    $script:sortIndex = 0
+    $script:hideAmounts = $true
+    $script:contribution = 0.0
+    $script:statusMessage = ""
+    $script:lastSnapshot = $null
+}
+Reset-ViewState
+
+function Format-Amount {
+    param($Value, $Decimals = 2)
+    if ($script:hideAmounts) { return "***" }
+    return Format-NumberLocalized $Value $Decimals
+}
+
+function Get-SortedPortfolio {
+    param([object[]]$Portfolio, [string]$SortName)
+    switch ($SortName) {
+        "Value" { return $Portfolio | Sort-Object Value -Descending }
+        "P/L %" { return $Portfolio | Sort-Object GainPct -Descending }
+        "Day %" { return $Portfolio | Sort-Object DayChangePct -Descending }
+    }
+    return $Portfolio
+}
+
+# Applies a key press and tells the waiting loop what to do: "Exit", "Refresh", "Redraw" or nothing.
+function Invoke-ViewCommand {
+    param([string]$Command)
+
+    $script:statusMessage = ""
+    switch ($Command) {
+        "Exit" {
+            # Esc goes back from a secondary view first.
+            if ($script:viewMode -ne "Report") { $script:viewMode = "Report"; return "Redraw" }
+            return "Exit"
+        }
+        "Refresh" { return "Refresh" }
+        "Period" { $script:periodIndex = ($script:periodIndex + 1) % $script:periodNames.Count; $script:viewMode = "Report"; return "Redraw" }
+        "Sort" { $script:sortIndex = ($script:sortIndex + 1) % $script:sortNames.Count; $script:viewMode = "Report"; return "Redraw" }
+        "Mask" { $script:hideAmounts = -not $script:hideAmounts; return "Redraw" }
+        { $_ -in "Allocation", "Benchmark" } {
+            $script:viewMode = if ($script:viewMode -eq $Command) { "Report" } else { $Command }
+            return "Redraw"
+        }
+        "Contribution" {
+            if ($script:viewMode -ne "Allocation") { return $null }
+            $answer = Read-Host "New money to invest in EUR (empty to clear)"
+            $amount = 0.0
+            if ([string]::IsNullOrWhiteSpace($answer)) { $script:contribution = 0.0 }
+            elseif ([double]::TryParse(($answer -replace ',', '.'), [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$amount)) { $script:contribution = $amount }
+            else { $script:statusMessage = "'$answer' is not an amount. Type digits only, e.g. 1500 or 1500,50." }
+            return "Redraw"
+        }
+        "Export" {
+            if ($null -eq $script:lastSnapshot) { return $null }
+            try {
+                $saved = foreach ($format in "csv", "json") {
+                    Export-PfPeekSnapshot -Snapshot $script:lastSnapshot -Format $format -Directory $script:exportDirectory
+                }
+                $script:statusMessage = "Saved $(@($saved)[0]) (and .json)"
+            }
+            catch { $script:statusMessage = "Export failed: $($_.Exception.Message)" }
+            return "Redraw"
+        }
+    }
+    return $null
+}
+
+$script:keyHelp = @(
+    "R  refresh data now"
+    "P  period of the historical chart (All, 1Y, YTD, 6M, 1M)"
+    "S  sort positions (Default, Value, P/L %, Day %)"
+    "M  hide / show amounts"
+    "A  allocation and rebalancing (C inside it: new money to invest)"
+    "B  benchmark comparison"
+    "E  export a CSV and JSON snapshot to the 'exported' folder (amounts are never hidden in files)"
+    "H  this help"
+    "Esc  back to the report, or quit"
+)
+
+# Shortcut keys are white, Esc is red, and selected choices are cyan.
+function Get-KeyLegend {
+    param([int]$Width = 120, [string]$View = "Report")
+
+    $gray = "$([char]27)[90m"
+    $lightGray = "$([char]27)[37m"
+    $cyan = "$([char]27)[96m"
+    $white = "$([char]27)[97m"
+    $red = "$([char]27)[91m"
+    $word = {
+        param([string]$Label, [bool]$Active)
+        if ($Active) { "$white$Label$gray" } else { "$white$($Label.Substring(0, 1))$gray$($Label.Substring(1))" }
+    }
+    $choices = {
+        param([string]$Label, [string[]]$Names, [int]$Selected)
+        $values = for ($i = 0; $i -lt $Names.Count; $i++) {
+            $name = $Names[$i].Replace(" ", "")
+            if ($i -eq $Selected) { "$cyan$name$gray" } else { "$lightGray$name$gray" }
+        }
+        "$(& $word $Label $false): $($values -join ' ')"
+    }
+
+    $mask = & $word "Mask" $script:hideAmounts
+    $common = @((& $word "Export" $false), (& $word "Help" $false))
+    $items = if ($View -eq "Report") {
+        @(
+            (& $choices "Period" $script:periodNames $script:periodIndex)
+            (& $choices "Sort" $script:sortNames $script:sortIndex)
+            (& $word "Refresh" $false)
+            $mask
+            (& $word "Allocation" $false)
+            (& $word "Benchmark" $false)
+        ) + $common + "${red}Esc$gray quit"
+    }
+    else {
+        @(
+            (& $word "Allocation" ($View -eq "Allocation"))
+            (& $word "Benchmark" ($View -eq "Benchmark"))
+            if ($View -eq "Allocation") { & $word "Contribution" $false }
+            (& $word "Refresh" $false)
+            $mask
+        ) + $common + "${red}Esc$gray back"
+    }
+
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $line = ""
+    $length = 0
+    foreach ($item in $items) {
+        $itemLength = ($item -replace "\x1b\[[0-9;]*m", "").Length
+        if ($length -gt 0 -and $length + 2 + $itemLength -ge $Width) {
+            $lines.Add("$gray$line$([char]27)[0m")
+            $line = ""
+            $length = 0
+        }
+        if ($length -gt 0) { $line += "  "; $length += 2 }
+        $line += $item
+        $length += $itemLength
+    }
+    if ($line.Length -gt 0) { $lines.Add("$gray$line$([char]27)[0m") }
+
+    return , $lines.ToArray()
+}
+
+# Green for gains/purchases, red for losses/sales, unchanged when zero or unknown.
+function Add-TrendColor {
+    param([string]$Text, $Value)
+
+    if ($null -eq $Value -or $Value -eq 0) { return $Text }
+    $code = if ($Value -gt 0) { 92 } else { 91 }
+    return "$([char]27)[${code}m$Text$([char]27)[0m"
+}
+
+# Text of the allocation and benchmark views.
+function Get-AllocationView {
+    param($Plan, [double]$Tolerance, [double]$Contribution)
+
+    $signed = { param($v) $s = if ($v -gt 0) { "+" } else { "" }; "$s$(Format-NumberLocalized $v 1)" }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("")
+    $lines.Add(("  {0,-10} {1,14} {2,8} {3,8} {4,7}  {5}" -f $Plan.Mode, "Value EUR", "Now %", "Target %", "Drift", "Action"))
+    foreach ($row in ($Plan.Rows | Sort-Object CurrentPct -Descending)) {
+        $target = ""; $drift = ""; $action = ""
+        # Pad before colouring: the colour codes would otherwise count in the column width.
+        $driftCell = "{0,7}" -f ""
+        if ($Plan.HasTargets) {
+            $target = Format-NumberLocalized $row.TargetPct 1
+            $drift = & $signed $row.Drift
+            # Same colour as the action; no colour within the tolerance.
+            $driftCell = Add-TrendColor ("{0,7}" -f $drift) $row.Trade
+            $action = "ok"
+            if ($row.Trade -ne 0) {
+                $verb = if ($row.Trade -gt 0) { "buy " } else { "sell" }
+                $action = "$verb EUR $(Format-Amount ([math]::Abs($row.Trade)))"
+                if ($null -ne $row.Units -and $row.Units -ne 0 -and -not $script:hideAmounts) { $action += " (about $([math]::Abs($row.Units)) units)" }
+                $action = Add-TrendColor $action $row.Trade
+            }
+        }
+        $lines.Add(("  {0,-10} {1,14} {2,8} {3,8} {4}  {5}" -f $row.Key, (Format-Amount $row.Value), (Format-NumberLocalized $row.CurrentPct 1), $target, $driftCell, $action))
+    }
+    $lines.Add(("  {0,-10} {1,14}" -f "TOTAL", (Format-Amount $Plan.Total)))
+    $lines.Add("")
+    if (-not $Plan.HasTargets) {
+        $lines.Add("  No targets set. Add them to pfpeek.config.json next to the script (total 100), then press R or restart:")
+        $lines.Add('    { "targets": { "EQTY": 80, "MMKT": 15, "COMM": 5 } }        by category')
+        $lines.Add('    { "targets": { "XD9U.MI": 60, "EXUS.MI": 40 } }              or by ticker')
+    }
+    else {
+        $lines.Add("  Differences within $(Format-NumberLocalized $Tolerance 1) points are 'ok'. Commissions and taxes on sales are not included.")
+        if ($null -eq $Plan.MinimumContribution) { $lines.Add("  Something held has a target of 0: the targets cannot be reached without selling.") }
+        else { $lines.Add("  New money needed to reach the targets without selling: EUR $(Format-Amount $Plan.MinimumContribution)") }
+        if ($Contribution -gt 0) {
+            $lines.Add("")
+            $lines.Add("  Buy-only plan for EUR $(Format-Amount $Contribution):")
+            foreach ($row in ($Plan.Rows | Where-Object { $_.BuyOnly -ge 0.01 } | Sort-Object BuyOnly -Descending)) {
+                $lines.Add(("    {0,-10} {1}" -f $row.Key, (Add-TrendColor ("buy EUR {0,12}" -f (Format-Amount $row.BuyOnly)) 1)))
+            }
+        }
+        else { $lines.Add("  Press C to see how to split new money without selling.") }
+    }
+    return , $lines.ToArray()
+}
+
+function Get-BenchmarkView {
+    param([System.Collections.IDictionary]$Weights, [object[]]$Periods, $SameFlows, [double]$PortfolioValue, $PortfolioMwrr)
+
+    $percent = {
+        param($v)
+        if ($null -eq $v) { return "N/A" }
+        $p = [math]::Round($v * 100, 2) + 0.0
+        $s = if ($p -gt 0) { "+" } else { "" }
+        "$s$(Format-NumberLocalized $p 2)%"
+    }
+    # Sign after rounding, so that "0,00%" is not coloured.
+    $returnCell = {
+        param($v, [string]$Format = "{0}")
+        $sign = if ($null -ne $v) { [math]::Round($v * 100, 2) }
+        Add-TrendColor ($Format -f (& $percent $v)) $sign
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("")
+    if ($null -eq $Weights -or $Weights.Count -eq 0) {
+        $lines.Add('  No benchmark set. Example for pfpeek.config.json: { "benchmark": "VWCE.MI" }')
+        return , $lines.ToArray()
+    }
+    $lines.Add("  Benchmark: " + (@($Weights.Keys | ForEach-Object { "$(Format-NumberLocalized $Weights[$_] 0)% $_" }) -join " + "))
+    $lines.Add("")
+    if (@($Periods).Count -eq 0) {
+        $lines.Add("  Not available: benchmark prices or transactions are missing (press H).")
+        return , $lines.ToArray()
+    }
+    $lines.Add(("  {0,-6} {1,-12} {2,10} {3,10} {4,10}" -f "Period", "From", "Portfolio", "Benchmark", "Diff pts"))
+    foreach ($row in $Periods) {
+        $difference = "N/A"
+        $points = $null
+        if ($null -ne $row.Portfolio -and $null -ne $row.Benchmark) {
+            $points = [math]::Round(($row.Portfolio - $row.Benchmark) * 100, 2) + 0.0
+            $difference = $(if ($points -gt 0) { "+" } else { "" }) + (Format-NumberLocalized $points 2)
+        }
+        $lines.Add(("  {0,-6} {1,-12} {2} {3} {4}" -f $row.Period, $row.From.ToString('dd/MM/yyyy'), (& $returnCell $row.Portfolio "{0,10}"), (& $returnCell $row.Benchmark "{0,10}"), (Add-TrendColor ("{0,10}" -f $difference) $points)))
+    }
+    $lines.Add("")
+    $lines.Add("  Returns are time-weighted (deposits and withdrawals neutralized) and not annualized.")
+    if ($null -ne $SameFlows) {
+        $lines.Add("")
+        $lines.Add("  Same deposits and withdrawals invested in the benchmark:")
+        $lines.Add("    Benchmark value today: EUR $(Format-Amount $SameFlows.Value)   MWRR $(& $returnCell $SameFlows.MWRR) annual")
+        $lines.Add("    Your value today:      EUR $(Format-Amount $PortfolioValue)   MWRR $(& $returnCell $PortfolioMwrr) annual")
+        $gap = [math]::Round($PortfolioValue - $SameFlows.Value, 2)
+        $lines.Add("    Difference:            $(Add-TrendColor "EUR $(Format-Amount $gap)" $gap)")
+        $lines.Add("  Your value includes cash and every cost paid; the benchmark has no commissions or taxes.")
+    }
+    return , $lines.ToArray()
+}
+
 if ($CoreOnly) { return }
+
+$batchMode = $Once -or [bool]$Export
+$script:batchMode = $batchMode
+
+# --- SETTINGS FROM pfpeek.config.json (they override the values at the top of this file) ---
+$scriptDirectory = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$targets = $null
+$tolerancePoints = 2.0
+$benchmarkWeights = [ordered]@{ "VWCE.MI" = 100.0 }
+$exportFolder = $null
+$configWarnings = @()
+$configFile = if ($ConfigPath) { $ConfigPath } else { Join-Path $scriptDirectory "pfpeek.config.json" }
+if ($ConfigPath -or (Test-Path -LiteralPath $configFile)) {
+    try { $config = Import-PfPeekConfig -Path $configFile }
+    catch {
+        Stop-WithIssue -Title "The configuration file cannot be used" `
+            -Cause "'$configFile': $($_.Exception.Message)" `
+            -Fix "Correct the file, or delete it to use the settings at the top of pfpeek.ps1. Use double quotes, dot as decimal separator and double backslashes in paths." `
+            -Example '{ "refreshMinutes": 10, "csvPath": "C:\\Data\\Movimenti.csv" }'
+    }
+    $configWarnings = $config.Warnings
+    $s = $config.Settings
+    if ($s.ContainsKey("csvPath")) { $csvPath = $s.csvPath; $configuredCsvPath = $s.csvPath }
+    if ($s.ContainsKey("manualTransactionsCsv")) { $manualTransactionsCSV = $s.manualTransactionsCsv }
+    if ($s.ContainsKey("useCsvPortfolio")) { $useCsvPortfolio = $s.useCsvPortfolio }
+    if ($s.ContainsKey("tickerSuffix")) { $tickerSuffix = $s.tickerSuffix }
+    if ($s.ContainsKey("manualAssets")) { $manualAssets = $s.manualAssets }
+    if ($s.ContainsKey("assetsSorting")) { $assetsSorting = $s.assetsSorting }
+    if ($s.ContainsKey("refreshMinutes")) { $refreshCountdown = $s.refreshMinutes }
+    if ($s.ContainsKey("startDate")) { $startDateConfig = $s.startDate }
+    if ($s.ContainsKey("logFolder")) { $logFolder = $s.logFolder }
+    if ($s.ContainsKey("exportFolder")) { $exportFolder = $s.exportFolder }
+    if ($s.ContainsKey("showValuesInTitle")) { $showValuesInTitle = $s.showValuesInTitle }
+    if ($s.ContainsKey("hideAmounts")) { $script:hideAmounts = $s.hideAmounts }
+    if ($s.ContainsKey("targets")) { $targets = $s.targets }
+    if ($s.ContainsKey("tolerancePoints")) { $tolerancePoints = $s.tolerancePoints }
+    if ($s.ContainsKey("contribution")) { $script:contribution = $s.contribution }
+    if ($s.ContainsKey("benchmark")) { $benchmarkWeights = $s.benchmark }
+}
+$script:yahooCacheMinutes = $refreshCountdown
+$yahooCachePath = Join-Path $scriptDirectory "pfpeek-yahoo-cache.xml"
+Import-YahooResponseCache -Path $yahooCachePath
+
+if ($batchMode) {
+    # Unattended runs never wait for a resize: use at least the minimum size.
+    $batchWidth = 120
+    $batchHeight = 50
+    try {
+        if ($Host.UI.RawUI.WindowSize.Width -gt 0) {
+            $batchWidth = $Host.UI.RawUI.WindowSize.Width
+            $batchHeight = [math]::Max($batchHeight, $Host.UI.RawUI.WindowSize.Height)
+        }
+    }
+    catch { Write-Verbose "No console window: using a default size." }
+    if (-not $Once) { $batchHeight = 200 }
+    $script:fixedDimensions = [pscustomobject]@{ Width = [math]::Max($minWidth, $batchWidth); Height = $batchHeight }
+}
 
 # --- MINIMUM CONSOLE SIZE CHECK ---
 $consoleWidth = $minWidth
@@ -1097,8 +2491,9 @@ try {
     if ($Host.UI.RawUI.WindowSize.Width) { $consoleWidth = $Host.UI.RawUI.WindowSize.Width }
 }
 catch {
-    throw "Configuration error: pfpeek requires an interactive PowerShell host with console window dimensions. $_"
+    if (-not $batchMode) { throw "Configuration error: pfpeek requires an interactive PowerShell host with console window dimensions. $_" }
 }
+if ($batchMode) { $consoleWidth = $script:fixedDimensions.Width }
 if ($consoleWidth -lt $minWidth) {
     $startupSize = Get-ConsoleDimensions
     if ($null -eq $startupSize) { throw "Unable to determine console dimensions while waiting for a resize." }
@@ -1121,9 +2516,10 @@ if (-not (Test-Path $targetLogDir)) {
         [void][System.IO.Directory]::CreateDirectory($targetLogDir)
     }
     catch {
-        Write-Error "ERROR: Cannot create log directory '$targetLogDir': $_"
-        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-        exit
+        Stop-WithIssue -Title "The log folder cannot be created" `
+            -Cause "Creating '$targetLogDir' failed: $($_.Exception.Message)" `
+            -Fix "Set `$logFolder at the top of pfpeek.ps1 to a folder you can write to, or leave it `$null to use the script folder." `
+            -Example '$logFolder = $env:TEMP'
     }
 }
 
@@ -1133,9 +2529,10 @@ try {
     [System.IO.File]::Delete($testFile)
 }
 catch {
-    Write-Error "ERROR: No write access to the log folder '$targetLogDir': $_"
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-    exit
+    Stop-WithIssue -Title "The log folder is not writable" `
+        -Cause "pfpeek cannot write files in '$targetLogDir': $($_.Exception.Message)" `
+        -Fix "Give your user write permission on the folder, or set `$logFolder at the top of pfpeek.ps1 to another folder." `
+        -Example '$logFolder = $env:TEMP'
 }
 
 # --- PROGRESS TRACKING ---
@@ -1168,18 +2565,18 @@ function Step-Progress ($Activity, $Highlight = $null) {
 }
 
 # --- STEP 1: INITIALIZING & PREREQUISITES CHECK ---
-$totalSteps = 4
+$totalSteps = 3
 $script:currentStep = 0
 
 # 1. PowerShell Version Check (Requires PS 5.1+, works on both Windows PowerShell and PowerShell 7+)
+Set-ClassicProgressView
 Step-Progress "Checking PowerShell version"
 $psVer = $PSVersionTable.PSVersion
 if ($psVer.Major -lt 5 -or ($psVer.Major -eq 5 -and $psVer.Minor -lt 1)) {
-    Write-Error "ERROR: This script requires PowerShell 5.1 or higher to run properly."
-    Write-Warning "Your current version is: $psVer"
-    Write-Warning "Please download and install the latest PowerShell."
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-    exit
+    Stop-WithIssue -Title "This PowerShell version is too old" `
+        -Cause "You are running PowerShell $psVer; pfpeek requires 5.1 or later." `
+        -Fix "Install the latest PowerShell and run the script with it." `
+        -Example "winget install Microsoft.PowerShell`npwsh -File .\pfpeek.ps1"
 }
 
 # $IsWindows exists only on PowerShell 6+ (Core). On Windows PowerShell 5.1 ("Desktop" edition)
@@ -1217,28 +2614,26 @@ try {
     }
 }
 catch {
-    Write-Error "ERROR: The console does not support UTF-8 or Braille Unicode rendering."
-    Write-Warning "To fix this, configure your console font to a compatible TrueType font (e.g., Cascadia Code, JetBrains Mono, or Fira Code)."
-    Write-Warning "Get modern developer fonts at: https://www.nerdfonts.com"
-    $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-    exit
-}
-
-# 4. Internet Connectivity Check (to Yahoo Finance)
-Step-Progress "Checking internet connectivity"
-$pingTarget = "fc.yahoo.com"
-try {
-    $ip = [System.Net.Dns]::GetHostAddresses($pingTarget)
-    if ($null -eq $ip -or $ip.Count -eq 0) { Write-Warning "Yahoo Finance DNS lookup returned no addresses; the data request will determine whether a refresh is possible." }
-}
-catch {
-    Write-Warning "Yahoo Finance DNS lookup failed: $_. The script will retry after the next data refresh interval."
+    Stop-WithIssue -Title "The console cannot display the charts" `
+        -Cause "UTF-8 / Braille output could not be enabled: $($_.Exception.Message)" `
+        -Fix "Use Windows Terminal (https://aka.ms/terminal) or choose a TrueType font with Braille characters, such as Cascadia Code (https://www.nerdfonts.com)." `
+        -Example "Windows Terminal > Settings > Profile > Appearance > Font face: Cascadia Code"
 }
 
 # --------------------------------------------------
 
+$script:exportDirectory = if ($exportFolder) { $exportFolder } else { Join-Path $targetLogDir "exported" }
+$batchExitCode = 0
+
+$originalTitle = $null
+try { $originalTitle = $Host.UI.RawUI.WindowTitle } catch { }
+Set-AppTitle "pfpeek $([char]::ConvertFromUtf32(0x26AA)) loading..."
+
+# finally restores the window title, also on Ctrl+C.
+try {
 while ($true) {
-    Set-RefreshCountdownDisplay -Clear
+    # Nothing to rewrite before the first report: the console still shows the user's own text.
+    if (-not $batchMode -and $script:renderedTitle) { Set-RefreshCountdownDisplay -Clear }
 
     # Reset progress for each refresh cycle; startup prerequisites run only once.
     $totalSteps = if ($useCsvPortfolio) { 8 } else { 5 }
@@ -1246,11 +2641,14 @@ while ($true) {
 
     # Re-read dimensions in case the console was resized while the script was waiting.
     try {
-        if ($Host.UI.RawUI.WindowSize.Width) { $consoleWidth = $Host.UI.RawUI.WindowSize.Width }
+        if ($batchMode) { $consoleWidth = $script:fixedDimensions.Width }
+        elseif ($Host.UI.RawUI.WindowSize.Width) { $consoleWidth = $Host.UI.RawUI.WindowSize.Width }
     }
     catch {
-        Write-Error "ERROR: pfpeek requires an interactive PowerShell host with console window dimensions: $_"
-        exit
+        Stop-WithIssue -Title "The console size cannot be read" `
+            -Cause "pfpeek needs an interactive console window: $($_.Exception.Message)" `
+            -Fix "Run the script in Windows Terminal or a PowerShell console, not in ISE or with redirected output." `
+            -Example "pwsh -File .\pfpeek.ps1"
     }
     if ($consoleWidth -lt $minWidth) {
         $currentSize = Get-ConsoleDimensions
@@ -1259,28 +2657,48 @@ while ($true) {
         continue
     }
 
-    Clear-Host
+    Clear-DataIssues
+    if (@($configWarnings).Count -gt 0) {
+        Add-DataIssue -Key "config" -Title "Some settings in the configuration file are ignored" `
+            -Cause (@($configWarnings | ForEach-Object { "- $_" }) -join "`n") `
+            -Effect "The values at the top of pfpeek.ps1 (or the defaults) are used instead." `
+            -Fix "Correct $configFile and restart pfpeek. pfpeek.config.sample.json shows every setting." `
+            -Example '{ "targets": { "EQTY": 80, "MMKT": 20 }, "benchmark": { "VWCE.MI": 80, "XEON.MI": 20 } }'
+    }
 
     # --- STEP 2: BUILD PORTFOLIO (FROM CSV OR MANUAL) ---
     if ($useCsvPortfolio) {
         Step-Progress "Locating Directa CSV export file"
 
         $searchDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+        $manualCsvPath = if (-not [string]::IsNullOrWhiteSpace($manualTransactionsCSV)) {
+            $manualTransactionsCSV
+        } else {
+            Join-Path $searchDir "movimentiAggiuntivi.csv"
+        }
         try {
-            $csvPath = Resolve-DirectaCsvPath -ConfiguredPath $configuredCsvPath -SearchDirectory $searchDir
+            $csvPath = Resolve-DirectaCsvPath -ConfiguredPath $configuredCsvPath -SearchDirectory $searchDir -AdditionalTransactionsPath $manualCsvPath
         }
         catch {
-            Write-Error "ERROR: $_"
-            Write-Warning "Set `$csvPath to the full path of your Directa export, or copy the CSV into the script folder."
-            Write-Warning "Alternatively, set `$useCsvPortfolio = `$false to use the manual portfolio."
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-            exit
+            Stop-WithIssue -Title "No Directa transactions file found" `
+                -Cause "$($_.Exception.Message)" `
+                -Fix "Download the 'Movimenti' CSV from Directa into '$searchDir', or set `$csvPath to its full path. To work without a CSV, set `$useCsvPortfolio = `$false and fill `$manualAssets." `
+                -Example '$csvPath = "C:\Users\me\Downloads\Movimenti_J1234_20-7-2026.csv"'
         }
         if (-not (Test-Path $csvPath)) {
-            Write-Error "ERROR: CSV file not found: $csvPath"
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-            exit
+            Stop-WithIssue -Title "The configured CSV file does not exist" `
+                -Cause "`$csvPath points to '$csvPath', which was not found." `
+                -Fix "Correct `$csvPath at the top of pfpeek.ps1, or set it to `$null to pick the newest Movimenti*.csv automatically." `
+                -Example '$csvPath = $null'
         }
+        if ([string]::Equals([System.IO.Path]::GetFullPath($csvPath), [System.IO.Path]::GetFullPath($manualCsvPath), [System.StringComparison]::OrdinalIgnoreCase)) {
+            Stop-WithIssue -Title "The same CSV is used twice" `
+                -Cause "Both the Directa export and the additional-transactions file point to '$csvPath'." `
+                -Fix "Use two different files: `$csvPath for the Directa export, `$manualTransactionsCSV (or movimentiAggiuntivi.csv) for your extra rows." `
+                -Example '$manualTransactionsCSV = ""'
+        }
+
+        $csvRowExample = "Data operazione;Data valuta;Tipo operazione;Ticker;Isin;Protocollo;Descrizione;Quantità;Importo euro;Importo Divisa;Divisa;Riferimento ordine`n03-08-2024;06-08-2024;Acquisto;VWCE;IE00BK5BQT80;;Buy;2;-240,00;;EUR;"
 
         Step-Progress "Parsing CSV transactions" (Split-Path $csvPath -Leaf)
 
@@ -1288,24 +2706,16 @@ while ($true) {
             $movimenti = ConvertFrom-DirectaCsvLines -Lines @(Get-Content -Path $csvPath -Encoding UTF8) -Path $csvPath
         }
         catch {
-            Write-Error "ERROR: $_"
-            Write-Warning "Ensure the file is an original Directa Trading 'Movimenti' export."
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-            exit
+            Stop-WithIssue -Title "The Directa CSV cannot be read" `
+                -Cause "$($_.Exception.Message)" `
+                -Fix "Download the 'Movimenti' export again from Directa, or correct the indicated row. Dates are dd-MM-yyyy and numbers use a comma as decimal separator." `
+                -Example $csvRowExample
         }
 
         # 3b. Locate (or create) the manual transactions CSV, and merge its rows in.
         # Same column layout/format/delimiter as the Directa export, so it's parsed
         # with the exact same $csvHeaderFields and flows through the same aggregation
         # logic below as the CSV-sourced movimenti.
-        $manualCsvPath = if ($null -ne $manualTransactionsCSV -and $manualTransactionsCSV.Trim() -ne "") {
-            $manualTransactionsCSV
-        }
-        else {
-            $manualCsvDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
-            Join-Path $manualCsvDir "movimentiAggiuntivi.csv"
-        }
-
         if (-not (Test-Path $manualCsvPath)) {
             try {
                 # Same header text as the Directa export, so the file can also be
@@ -1315,9 +2725,10 @@ while ($true) {
                 [System.IO.File]::WriteAllText($manualCsvPath, "$manualCsvHeaderLine`r`n", $utf8NoBom)
             }
             catch {
-                Write-Error "ERROR: Cannot create manual transactions CSV '$manualCsvPath': $_"
-                $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-                exit
+                Stop-WithIssue -Title "The additional-transactions file cannot be created" `
+                    -Cause "Creating '$manualCsvPath' failed: $($_.Exception.Message)" `
+                    -Fix "Check the folder permissions, or set `$manualTransactionsCSV to a writable path." `
+                    -Example '$manualTransactionsCSV = "C:\Users\me\Documents\movimentiAggiuntivi.csv"'
             }
         }
 
@@ -1328,48 +2739,38 @@ while ($true) {
                 -NormalizeDateSeparators
         }
         catch {
-            Write-Error "ERROR: $_"
-            Write-Warning "Ensure the file uses the same column layout as the Directa Trading 'Movimenti' export."
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-            exit
+            Stop-WithIssue -Title "Your additional-transactions CSV has a wrong row" `
+                -Cause "$($_.Exception.Message)" `
+                -Fix "Correct the indicated row. It needs the same columns as the Directa export, separated by ';', dates dd-MM-yyyy and a comma as decimal separator." `
+                -Example $csvRowExample
         }
         if ($manualTransactions.Count -gt 0) { $movimenti = @($movimenti) + @($manualTransactions) }
 
         Step-Progress "Aggregating portfolio positions"
 
-        # 4. Aggregate transactions per ticker
-        $positions = @{}
-        foreach ($m in $movimenti) {
-            $ticker = $m.Ticker
-            if ([string]::IsNullOrWhiteSpace($ticker)) { continue }
-
-            if (-not $positions.ContainsKey($ticker)) {
-                $positions[$ticker] = @{ BoughtQty = 0.0; BoughtCost = 0.0; SoldQty = 0.0; SoldValue = 0.0 }
-            }
-
-            $qty = ConvertTo-ItalianDouble $m.Quantita
-            $importo = ConvertTo-ItalianDouble $m.ImportoEuro
-
-            switch -Wildcard ($m.TipoOperazione) {
-                "Acquisto" { $positions[$ticker].BoughtQty += $qty; $positions[$ticker].BoughtCost += [math]::Abs($importo) }
-                "Commissioni" { $positions[$ticker].BoughtCost += [math]::Abs($importo) }
-                "Vendita" { $positions[$ticker].SoldQty += $qty; $positions[$ticker].SoldValue += [math]::Abs($importo) }
-                default { }
-            }
+        # Commissions are reported separately because the CSV does not reliably
+        # identify whether a commission belongs to a purchase or a sale.
+        try {
+            $positions = Get-PortfolioPositions -Transactions $movimenti
+        }
+        catch {
+            Stop-WithIssue -Title "Your trades are inconsistent" `
+                -Cause "$($_.Exception.Message)" `
+                -Fix "A sale usually fails because the matching purchase is missing (for example bought before the export period, or transferred from another broker). Add that purchase to movimentiAggiuntivi.csv with an earlier date." `
+                -Example $csvRowExample
         }
 
         # 5. Build $assets from CSV positions
         $assets = @()
         foreach ($ticker in $positions.Keys) {
             $p = $positions[$ticker]
-            $netQty = $p.BoughtQty - $p.SoldQty
-            if ($p.BoughtQty -le 0 -or $netQty -le 0.0001) { continue }
-
-            $avgCost = $p.BoughtCost / $p.BoughtQty
+            if ($p.Qty -le 0) { continue }
+            $avgCost = $p.Cost / [double]$p.Qty
             $assets += @{
-                Ticker  = "$ticker$tickerSuffix"
-                AvgCost = [math]::Round($avgCost, 4)
-                Qty     = [math]::Round($netQty, 4)
+                Ticker  = Get-YahooTicker -Ticker $ticker -Suffix $tickerSuffix
+                RawTicker = $ticker
+                AvgCost = $avgCost
+                Qty     = $p.Qty
             }
         }
 
@@ -1377,23 +2778,39 @@ while ($true) {
         # already present from the CSV (a ticker already held is left as reconstructed
         # from the CSV transactions, which is the more accurate/up-to-date source).
         $csvTickersSet = @{}
+        $manualOnlyTickers = [System.Collections.Generic.List[string]]::new()
         foreach ($a in $assets) { $csvTickersSet[$a.Ticker] = $true }
         foreach ($manualAsset in $manualAssets) {
             if (-not $csvTickersSet.ContainsKey($manualAsset.Ticker)) {
-                $assets += $manualAsset
+                $assets += @{ Ticker = $manualAsset.Ticker; AvgCost = $manualAsset.AvgCost; Qty = $manualAsset.Qty }
                 $csvTickersSet[$manualAsset.Ticker] = $true
+                $manualOnlyTickers.Add($manualAsset.Ticker)
             }
         }
 
         if ($assets.Count -eq 0) {
-            Write-Error "ERROR: No open positions found in CSV: $csvPath"
-            $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-            exit
+            Stop-WithIssue -Title "There is nothing to show" `
+                -Cause "All positions in '$csvPath' are closed (or there are no trades), and `$manualAssets adds none." `
+                -Fix "Check that the CSV is your latest export, or add holdings to `$manualAssets." `
+                -Example '$manualAssets = @( @{ Ticker = "VWCE.MI"; AvgCost = 120.50; Qty = 10 } )'
         }
     }
     else {
         Step-Progress "Loading manual portfolio configuration"
-        $assets = $manualAssets
+        $assets = @($manualAssets | ForEach-Object { @{ Ticker = $_.Ticker; AvgCost = $_.AvgCost; Qty = $_.Qty } })
+    }
+
+    foreach ($asset in $assets) {
+        $quantity = [double]$asset.Qty
+        $averageCost = [double]$asset.AvgCost
+        if ([string]::IsNullOrWhiteSpace([string]$asset.Ticker) -or
+            $quantity -le 0 -or $averageCost -lt 0 -or [double]::IsNaN($quantity) -or [double]::IsInfinity($quantity) -or
+            [double]::IsNaN($averageCost) -or [double]::IsInfinity($averageCost)) {
+            Stop-WithIssue -Title "A portfolio entry is invalid" `
+                -Cause "Entry with ticker '$($asset.Ticker)' has quantity '$($asset.Qty)' and average cost '$($asset.AvgCost)'." `
+                -Fix "Every entry in `$manualAssets needs a ticker, a positive quantity and a non-negative average cost (dot as decimal separator)." `
+                -Example '@{ Ticker = "BTC-USD"; AvgCost = 91755.98; Qty = 0.001197 }'
+        }
     }
 
     # 7. Sort $assets according to the $assetsSorting sequence (not $manualAssets, which is
@@ -1428,17 +2845,11 @@ while ($true) {
 
         $totalTickersTraded = $positions.Keys.Count
         $totalOpenPositions = $assets.Count
-        $totalClosedPositions = $totalTickersTraded - $totalOpenPositions
+        $totalClosedPositions = @($positions.Keys | Where-Object { $positions[$_].BoughtQty -gt 0 -and $positions[$_].Qty -eq 0 }).Count
 
-        # Realized gains: proceeds from sales minus the average-cost basis of the
-        # sold shares, summed across every ticker with at least one sale (covers
-        # both fully closed positions and partial sells within still-open ones).
         $totalRealizedGain = 0.0
         foreach ($ticker in $positions.Keys) {
-            $p = $positions[$ticker]
-            if ($p.SoldQty -le 0) { continue }
-            $avgCostForSold = if ($p.BoughtQty -gt 0) { $p.BoughtCost / $p.BoughtQty } else { 0.0 }
-            $totalRealizedGain += $p.SoldValue - ($p.SoldQty * $avgCostForSold)
+            $totalRealizedGain += $positions[$ticker].RealizedGain
         }
 
         $buyDates = [System.Collections.Generic.List[datetime]]::new()
@@ -1511,8 +2922,8 @@ while ($true) {
         # IMPORTANT: Cash flows are from the INVESTOR's perspective:
         #   - Deposits (Conferimenti): NEGATIVE (money leaves investor)
         #   - Withdrawals (Prelievi): POSITIVE (money returns to investor)
-        #   - Costs (Commissioni, Bollo, Rit.etf): NEGATIVE
-        #   - Final value: POSITIVE (liquidation proceeds)
+        #   - Costs are internal: reflected in cash, not extra investor flows.
+        #   - Final value includes holdings and remaining cash.
         # ============================================================
         $cashflows = New-Object System.Collections.Generic.List[PSCustomObject]
 
@@ -1567,8 +2978,21 @@ while ($true) {
         # NOT included in $assets (which only holds currently open positions).
         $qtyHistory = Get-QtyHistory $movimenti
         $cashHistory = Get-CashHistory $movimenti
-        $openTickersRaw = @($assets | ForEach-Object { $_.Ticker.Substring(0, $_.Ticker.Length - $tickerSuffix.Length) })
-        $closedTickers = @($positions.Keys | Where-Object { ($openTickersRaw -notcontains $_) -and ($positions[$_].BoughtQty -gt 0) } | ForEach-Object { "$_$tickerSuffix" })
+        $inferredCash = @($cashHistory | Where-Object { $_.Inferred }).Count -gt 0
+        $unsupportedOperations = @($movimenti | Where-Object {
+                $_.TipoOperazione -notin @("Acquisto", "Vendita", "Commissioni", "Rit. etf", "Conferimento con bonifico", "Prelievo bonifico") -and
+                $_.TipoOperazione -notlike "Bollo portafoglio titoli*"
+            })
+        $negativeDailyCash = $false
+        for ($i = 0; $i -lt $cashHistory.Count; $i++) {
+            if (($i -eq $cashHistory.Count - 1 -or $cashHistory[$i + 1].DateUnix -ne $cashHistory[$i].DateUnix) -and $cashHistory[$i].Balance -lt -0.01) {
+                $negativeDailyCash = $true
+                break
+            }
+        }
+        $returnsHaveCompleteTransactions = -not $inferredCash -and -not $negativeDailyCash -and $unsupportedOperations.Count -eq 0
+        Add-TransactionHistoryIssues -CashHistory $cashHistory -UnsupportedOperations $unsupportedOperations -ExtraCsvPath $manualCsvPath
+        $closedTickers = @($positions.Keys | Where-Object { $positions[$_].Qty -eq 0 -and $positions[$_].BoughtQty -gt 0 } | ForEach-Object { Get-YahooTicker -Ticker $_ -Suffix $tickerSuffix })
         # ============================================================
     }
 
@@ -1577,9 +3001,10 @@ while ($true) {
     # 2. ROBUST PARSING OF CONFIG DATE
     $dateParsed = [DateTime]::MinValue
     if (-not [DateTime]::TryParseExact($startDateConfig, "dd/MM/yyyy", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$dateParsed)) {
-        Write-Error "ERROR: Configured start date ($startDateConfig) is invalid. Use dd/MM/yyyy format."
-        $null = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
-        exit
+        Stop-WithIssue -Title "The start date is not valid" `
+            -Cause "`$startDateConfig is '$startDateConfig'; the expected format is dd/MM/yyyy." `
+            -Fix "Correct `$startDateConfig at the top of pfpeek.ps1, or leave it empty to use your first purchase date." `
+            -Example '$startDateConfig = "03/08/2024"'
     }
     $customStartUnix = (New-Object DateTimeOffset ($dateParsed)).ToUnixTimeSeconds()
     $nowUnix = (New-Object DateTimeOffset ([DateTime]::UtcNow)).ToUnixTimeSeconds()
@@ -1588,8 +3013,11 @@ while ($true) {
 
     # Initialize web session
     $userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    $webSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
-    $webSession.Headers.Add("User-Agent", $userAgent)
+    if ($null -eq $script:yahooWebSession) {
+        $script:yahooWebSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+        $script:yahooWebSession.Headers.Add("User-Agent", $userAgent)
+    }
+    $webSession = $script:yahooWebSession
 
     # --- DATA INTERPOLATION FUNCTION (Simplified Linear Interpolation) ---
     function Invoke-InterpolateData ($originalValues, $targetSize) {
@@ -1893,16 +3321,26 @@ while ($true) {
 
     # --- FETCH DATA WITH TIMEOUT AND TRY/CATCH ---
     try {
-        Step-Progress "Connecting to Yahoo Finance"
+        $quoteCacheUrl = "https://query2.finance.yahoo.com/v7/finance/quote?symbols=$tickers"
+        $cachedQuoteResponse = Get-CachedYahooResponse -Url $quoteCacheUrl
+        Step-Progress $(if ($cachedQuoteResponse) { "Using cached Yahoo Finance data" } else { "Connecting to Yahoo Finance" })
 
-        $crumbResult = Get-YahooCrumb -WebSession $webSession
+        $crumbResult = if ($cachedQuoteResponse) {
+            [pscustomobject]@{ Crumb = $null; Diagnostics = @() }
+        } elseif ($script:yahooCrumb) {
+            [pscustomobject]@{ Crumb = $script:yahooCrumb; Diagnostics = @() }
+        } else {
+            Get-YahooCrumb -WebSession $webSession
+        }
         $crumb = $crumbResult.Crumb
-        if (-not $crumb) {
+        if ($crumb) { $script:yahooCrumb = $crumb }
+        $liveQuoteFailure = $null
+        if (-not $crumb -and -not $cachedQuoteResponse) {
             $diagnosticSummary = if ($crumbResult.Diagnostics.Count -gt 0) { $crumbResult.Diagnostics -join " | " } else { "No usable response from either strategy." }
             if ($script:lastGoodQuotes.Count -eq 0) {
                 throw "Unable to obtain a Yahoo Finance session token (crumb): $diagnosticSummary"
             }
-            Write-Warning "Unable to refresh Yahoo Finance quotes ($diagnosticSummary); continuing with cached quotes."
+            $liveQuoteFailure = "Yahoo Finance refused to open a session: $diagnosticSummary"
         }
         if ($crumbResult.Diagnostics.Count -gt 0) {
             Write-Verbose "Yahoo crumb retrieval diagnostics: $($crumbResult.Diagnostics -join ' | ')"
@@ -1911,11 +3349,16 @@ while ($true) {
         Step-Progress "Downloading real-time quotes"
 
         $freshQuotesBySymbol = @{}
-        if ($crumb) {
+        if ($cachedQuoteResponse) {
+            foreach ($quote in $cachedQuoteResponse.Data.quoteResponse.result) {
+                if ($quote.symbol) { $freshQuotesBySymbol[$quote.symbol] = $quote }
+            }
+        }
+        elseif ($crumb) {
             $encodedCrumb = [uri]::EscapeDataString($crumb)
-            $apiUrl = "https://query2.finance.yahoo.com/v7/finance/quote?symbols=$tickers&crumb=$encodedCrumb"
+            $apiUrl = "$quoteCacheUrl&crumb=$encodedCrumb"
             try {
-                $response = Invoke-YahooRequestWithRetry -Request {
+                $response = Invoke-YahooRequestWithRetry -CacheUrl $apiUrl -Request {
                     Invoke-RestMethod -Uri $apiUrl -WebSession $webSession -Method Get -TimeoutSec 10
                 }
                 foreach ($quote in $response.quoteResponse.result) {
@@ -1923,23 +3366,24 @@ while ($true) {
                 }
             }
             catch {
+                $statusCode = Get-YahooResponseStatusCode -ErrorRecord $_
+                if ($statusCode -eq 401 -or $statusCode -eq 403) {
+                    $script:yahooCrumb = $null
+                    $script:yahooWebSession = $null
+                }
                 if ($script:lastGoodQuotes.Count -eq 0) { throw }
                 $failureSummary = Get-YahooRequestFailureSummary -ErrorRecord $_
-                Write-Warning "Live Yahoo quote request failed ($failureSummary); continuing with cached quotes."
+                $liveQuoteFailure = "The live quote request failed: $failureSummary"
             }
         }
-        $quoteSnapshot = Resolve-QuoteSnapshot -FreshQuotes $freshQuotesBySymbol -Assets $assets -Cache $script:lastGoodQuotes
+        $quoteCacheEntry = Get-CachedYahooResponse -Url $quoteCacheUrl
+        $quoteDataTime = if ($quoteCacheEntry) { $quoteCacheEntry.FetchedAt } else { Get-Date }
+        $quoteSnapshot = Resolve-QuoteSnapshot -FreshQuotes $freshQuotesBySymbol -Assets $assets -Cache $script:lastGoodQuotes -QuoteFetchedAt $quoteDataTime
         $quotesBySymbol = $quoteSnapshot.Quotes
         $staleQuoteInfo = $quoteSnapshot.Stale
         $missingQuotes = $quoteSnapshot.Missing
         if ($quotesBySymbol.Count -eq 0) {
             throw "Yahoo Finance returned no fresh quotes and no cached quotes are available."
-        }
-        if ($staleQuoteInfo.Count -gt 0) {
-            Write-Warning "Using cached Yahoo quotes for $($staleQuoteInfo.Count) ticker(s); their ages will be shown in the report."
-        }
-        if ($missingQuotes.Count -gt 0) {
-            Write-Warning "Yahoo Finance returned no quote for: $($missingQuotes -join ', '). No cached quote is available; these positions will be omitted from current-value totals."
         }
 
         Step-Progress "Downloading historical & intraday data"
@@ -1954,77 +3398,73 @@ while ($true) {
         $stepInterval = ($endTime - $startTime) / ($intradaySteps - 1)
 
         $assetWorkerScript = {
-            param($asset, $webSession, $customStartUnix, $nowUnix, $today, $dateParsed, $startTime, $stepInterval, $intradaySteps)
+            param($asset, $webSession, $customStartUnix, $nowUnix, $today, $dateParsed, $startTime, $stepInterval, $intradaySteps, $retryHelpers, $cachedHistory, $yahooCache, $cacheMinutes)
+
+            . ([scriptblock]::Create($retryHelpers))
+            if ($null -ne $yahooCache) { $script:yahooResponseCache = $yahooCache; $script:yahooCacheMinutes = $cacheMinutes }
 
             $ticker = $asset.Ticker
             $avgCost = $asset.AvgCost
 
             $res = @{
                 Ticker           = $ticker
+                Currency         = $null
                 HistoricalCloses = $null
                 GlobalTimestamps = $null
                 CustomCloses     = $null
                 CustomTimestamps = $null
                 AlignedIntraday  = $null
+                HistoryFromCache = $false
                 Warnings         = [System.Collections.Generic.List[string]]::new()
             }
 
             function Invoke-SafeRest ($uri) {
-                for ($attempt = 1; $attempt -le 3; $attempt++) {
-                    try {
+                try {
+                    return Invoke-YahooRequestWithRetry -CacheUrl $uri -Request {
                         return Invoke-RestMethod -Uri $uri -WebSession $webSession -Method Get -TimeoutSec 10 -ErrorAction Stop
                     }
-                    catch {
-                        $response = $_.Exception.Response
-                        $statusProperty = if ($null -ne $response) { $response.PSObject.Properties["StatusCode"] } else { $null }
-                        $statusCode = if ($null -ne $statusProperty) { [int]$statusProperty.Value } else { $null }
-                        $isTransient = $null -eq $statusCode -or $statusCode -eq 408 -or $statusCode -eq 429 -or $statusCode -ge 500
-                        if (-not $isTransient -or $attempt -eq 3) {
-                            $statusLabel = if ($null -ne $statusCode) { " (HTTP $statusCode)" } else { "" }
-                            $res.Warnings.Add("Request failed for ${ticker} after $attempt attempt(s)${statusLabel}: $($_.Exception.Message)")
-                            return $null
-                        }
-
-                        $delaySeconds = [int][math]::Min(8, [math]::Pow(2, $attempt - 1))
-                        if ($statusCode -eq 429 -and $null -ne $response) {
-                            $headers = $response.PSObject.Properties["Headers"]
-                            $retryAfter = if ($null -ne $headers -and $null -ne $headers.Value) { $headers.Value["Retry-After"] } else { $null }
-                            $retryAfterSeconds = 0
-                            if ([int]::TryParse([string]$retryAfter, [ref]$retryAfterSeconds)) {
-                                $delaySeconds = [int][math]::Min(8, [math]::Max(1, $retryAfterSeconds))
-                            }
-                            else {
-                                $retryAfterDate = [datetime]::MinValue
-                                if ([datetime]::TryParse([string]$retryAfter, [ref]$retryAfterDate)) {
-                                    $delaySeconds = [int][math]::Min(8, [math]::Max(1, [math]::Ceiling(($retryAfterDate - (Get-Date)).TotalSeconds)))
-                                }
-                            }
-                        }
-                        Start-Sleep -Seconds $delaySeconds
-                    }
+                }
+                catch {
+                    $res.Warnings.Add("Request failed for ${ticker}: $($_.Exception.Message)")
+                    return $null
                 }
             }
 
             # --- CUSTOM HISTORY ---
-            $diffDays = ($today - $dateParsed).TotalDays
-            $interval = if ($diffDays -gt 180) { "1wk" } else { "1d" }
-            $customChartUrl = "https://query2.finance.yahoo.com/v8/finance/chart/${ticker}?period1=$customStartUnix&period2=$nowUnix&interval=$interval"
-            $customChartRes = Invoke-SafeRest $customChartUrl
-            if ($customChartRes -and $customChartRes.chart.result) {
+            if ($null -ne $cachedHistory) {
+                $res.Currency = $cachedHistory.Currency
+                $res.CustomTimestamps = $cachedHistory.Timestamps
+                $res.CustomCloses = $cachedHistory.Closes
+                $res.HistoryFromCache = $true
+            }
+            else {
+                $historyStartUnix = $customStartUnix - (7 * 86400)
+                $encodedTicker = [uri]::EscapeDataString($ticker)
+                $customChartUrl = "https://query2.finance.yahoo.com/v8/finance/chart/${encodedTicker}?period1=$historyStartUnix&period2=$nowUnix&interval=1d"
+                $customChartRes = Invoke-SafeRest $customChartUrl
+            }
+            if ($null -eq $cachedHistory -and $customChartRes -and $customChartRes.chart.result) {
+                $res.Currency = $customChartRes.chart.result[0].meta.currency
                 $res.CustomTimestamps = $customChartRes.chart.result[0].timestamp
                 $cCloses = $customChartRes.chart.result[0].indicators.quote[0].close
-                $cleanedC = [double[]]::new(@($cCloses).Count)
-                $lastValidC = $avgCost
-                for ($closeIndex = 0; $closeIndex -lt $cleanedC.Count; $closeIndex++) {
-                    $p = $cCloses[$closeIndex]
-                    if ($null -ne $p -and $p -is [valueType]) { $lastValidC = [double]$p }
-                    $cleanedC[$closeIndex] = $lastValidC
+                if (@($res.CustomTimestamps).Count -ne @($cCloses).Count) {
+                    $res.Warnings.Add("Historical price and timestamp counts differ for $ticker.")
+                    $res.CustomTimestamps = $null
+                } else {
+                    $cleanedC = [double[]]::new(@($cCloses).Count)
+                    $lastValidC = [double]::NaN
+                    for ($closeIndex = 0; $closeIndex -lt $cleanedC.Count; $closeIndex++) {
+                        $p = $cCloses[$closeIndex]
+                        if ($null -ne $p -and $p -is [valueType] -and [double]$p -gt 0 -and -not [double]::IsInfinity([double]$p)) { $lastValidC = [double]$p }
+                        $cleanedC[$closeIndex] = $lastValidC
+                    }
+                    $res.CustomCloses = $cleanedC
                 }
-                $res.CustomCloses = $cleanedC
             }
 
             # --- INTRADAY ---
-            $intraUrl = "https://query2.finance.yahoo.com/v8/finance/chart/${ticker}?range=1d&interval=2m"
+            $encodedTicker = [uri]::EscapeDataString($ticker)
+            $intraUrl = "https://query2.finance.yahoo.com/v8/finance/chart/${encodedTicker}?range=1d&interval=2m"
             $intraRes = Invoke-SafeRest $intraUrl
         
             $intraPoints = @{}
@@ -2043,9 +3483,12 @@ while ($true) {
             $intradayIndex = 0
 
             $alignedIntraday = [double[]]::new($intradaySteps)
-            $prevClosePrice = $avgCost
+            $prevClosePrice = [double]::NaN
             if ($intraRes -and $intraRes.chart.result) {
-                $prevClosePrice = [double]$intraRes.chart.result[0].meta.chartPreviousClose
+                if (-not $res.Currency) { $res.Currency = $intraRes.chart.result[0].meta.currency }
+                if ($null -ne $intraRes.chart.result[0].meta.chartPreviousClose) {
+                    $prevClosePrice = [double]$intraRes.chart.result[0].meta.chartPreviousClose
+                }
             }
             $alignedIntraday[0] = $prevClosePrice
             $lastKnownIntraPrice = $prevClosePrice
@@ -2087,6 +3530,7 @@ while ($true) {
         $throttleLimit = [math]::Max(1, [math]::Min(8, $assets.Count + $closedTickers.Count))
         $runspacePool = $null
         $pendingJobs = [System.Collections.Generic.List[object]]::new()
+        $downloadFailures = [System.Collections.Generic.List[string]]::new()
         try {
             $runspacePool = [runspacefactory]::CreateRunspacePool(1, $throttleLimit)
             $runspacePool.Open()
@@ -2099,10 +3543,14 @@ while ($true) {
                 startTime       = $startTime
                 stepInterval    = $stepInterval
                 intradaySteps   = $intradaySteps
+                retryHelpers    = "function Test-YahooQuote {`n$(${function:Test-YahooQuote})`n}`nfunction Get-YahooCacheKey {`n$(${function:Get-YahooCacheKey})`n}`nfunction Get-CachedYahooResponse {`n$(${function:Get-CachedYahooResponse})`n}`nfunction Test-YahooCacheResponse {`n$(${function:Test-YahooCacheResponse})`n}`nfunction Get-YahooResponseStatusCode {`n$(${function:Get-YahooResponseStatusCode})`n}`nfunction Invoke-YahooRequestWithRetry {`n$(${function:Invoke-YahooRequestWithRetry})`n}"
+                yahooCache      = $script:yahooResponseCache
+                cacheMinutes    = $script:yahooCacheMinutes
             }
             foreach ($asset in $assets) {
                 $workerParameters = $commonWorkerParameters.Clone()
                 $workerParameters.asset = $asset
+                $workerParameters.cachedHistory = $null
                 $workerParameters.webSession = New-IndependentWebRequestSession `
                     -SourceSession $webSession -CookieUri ([uri]"https://query2.finance.yahoo.com")
                 $pendingJobs.Add((Start-RunspaceScript -RunspacePool $runspacePool -ScriptBlock $assetWorkerScript -Parameters $workerParameters))
@@ -2110,6 +3558,7 @@ while ($true) {
             foreach ($closedTicker in $closedTickers) {
                 $workerParameters = $commonWorkerParameters.Clone()
                 $workerParameters.asset = @{ Ticker = $closedTicker; AvgCost = 0.0 }
+                $workerParameters.cachedHistory = $null
                 $workerParameters.webSession = New-IndependentWebRequestSession `
                     -SourceSession $webSession -CookieUri ([uri]"https://query2.finance.yahoo.com")
                 $pendingJobs.Add((Start-RunspaceScript -RunspacePool $runspacePool -ScriptBlock $assetWorkerScript -Parameters $workerParameters))
@@ -2120,7 +3569,7 @@ while ($true) {
                     $job.Pipe.EndInvoke($job.Handle)
                 }
                 catch {
-                    Write-Warning "WARNING: A background download task failed: $_"
+                    $downloadFailures.Add("A background download task failed: $($_.Exception.Message)")
                 }
             }
         }
@@ -2130,7 +3579,7 @@ while ($true) {
                     if (-not $job.Handle.IsCompleted) { $job.Pipe.Stop() }
                 }
                 catch {
-                    Write-Warning "Unable to stop a background data task cleanly: $_"
+                    $downloadFailures.Add("A background download task could not be stopped: $($_.Exception.Message)")
                 }
                 finally {
                     $job.Pipe.Dispose()
@@ -2141,6 +3590,83 @@ while ($true) {
             }
         }
 
+        $exchangeRates = [System.Collections.Generic.Dictionary[string,object]]::new([System.StringComparer]::Ordinal)
+        $currencyByTicker = @{}
+        foreach ($asset in $assets) {
+            if ($quotesBySymbol.ContainsKey($asset.Ticker)) {
+                $currencyByTicker[$asset.Ticker] = [string]$quotesBySymbol[$asset.Ticker].currency
+            }
+        }
+        $conversionFailures = @{}
+        foreach ($r in $parallelResults) {
+            $currency = if ($currencyByTicker.ContainsKey($r.Ticker)) { $currencyByTicker[$r.Ticker] } else { [string]$r.Currency }
+            if ([string]::IsNullOrWhiteSpace($currency)) {
+                $downloadFailures.Add("Yahoo did not report the currency of $($r.Ticker), so its historical prices cannot be converted to EUR.")
+                continue
+            }
+            $currencyByTicker[$r.Ticker] = $currency
+        }
+        foreach ($currency in $currencyByTicker.Values) {
+            if (-not $exchangeRates.ContainsKey($currency)) {
+                try {
+                    $exchangeRates[$currency] = Get-YahooEuroExchangeRate -Currency $currency -StartUnix ($customStartUnix - 7 * 86400) -NowUnix $nowUnix -WebSession $webSession
+                }
+                catch {
+                    $conversionFailures[$currency] = $_.Exception.Message
+                    $exchangeRates[$currency] = $null
+                }
+            }
+        }
+        if ($conversionFailures.Count -gt 0) {
+            $currencyList = @($conversionFailures.Keys | ForEach-Object { "- ${_}: $($conversionFailures[$_])" })
+            Add-DataIssue -Key "exchange-rates" -Severity Error -Title "Some exchange rates to euro are unavailable" `
+                -Cause "Yahoo Finance did not provide the exchange rate for:`n$($currencyList -join "`n")" `
+                -Effect "Assets in these currencies cannot be valued in EUR: they are left out of the totals and TWRR/MWRR may show N/A." `
+                -Fix "Usually temporary: wait for the next refresh or restart pfpeek. You can check the pair on https://finance.yahoo.com." `
+                -Example "For US dollars the Yahoo symbol is USDEUR=X:`nhttps://finance.yahoo.com/quote/USDEUR=X"
+        }
+        $missingQuoteList = [System.Collections.Generic.List[string]]::new()
+        foreach ($ticker in $missingQuotes) { $missingQuoteList.Add($ticker) }
+        foreach ($asset in $assets) {
+            if (-not $quotesBySymbol.ContainsKey($asset.Ticker)) { continue }
+            $currency = [string]$quotesBySymbol[$asset.Ticker].currency
+            if (-not $exchangeRates.ContainsKey($currency) -or $null -eq $exchangeRates[$currency]) {
+                [void]$quotesBySymbol.Remove($asset.Ticker)
+                if ($staleQuoteInfo.ContainsKey($asset.Ticker)) { [void]$staleQuoteInfo.Remove($asset.Ticker) }
+                if (-not $missingQuoteList.Contains($asset.Ticker)) { $missingQuoteList.Add($asset.Ticker) }
+                continue
+            }
+            $rate = $exchangeRates[$currency]
+            $convertedQuote = $quotesBySymbol[$asset.Ticker].PSObject.Copy()
+            $convertedQuote.regularMarketPrice = [double]$convertedQuote.regularMarketPrice * $rate.Current
+            $convertedQuote.regularMarketPreviousClose = [double]$convertedQuote.regularMarketPreviousClose * $rate.Previous
+            $quotesBySymbol[$asset.Ticker] = $convertedQuote
+            if (-not $useCsvPortfolio -or $manualOnlyTickers -contains $asset.Ticker) {
+                $asset.AvgCost = [double]$asset.AvgCost * $rate.Current
+            }
+        }
+        $missingQuotes = $missingQuoteList.ToArray()
+
+        if ($missingQuotes.Count -gt 0) {
+            $reason = if ($liveQuoteFailure) { " $liveQuoteFailure" } else { "" }
+            Add-DataIssue -Key "missing-quotes" -Severity Error -Title "No price for: $($missingQuotes -join ', ')" `
+                -Cause "Yahoo Finance returned no usable quote (or no EUR exchange rate) for $($missingQuotes -join ', '), and no earlier price is stored from this session.$reason" `
+                -Effect "These positions are left out of the totals, so Value, P/L and Day change are incomplete; TWRR and MWRR show N/A." `
+                -Fix "Check that the symbol exists on https://finance.yahoo.com. Tickers from the CSV get the suffix '$tickerSuffix'; in `$manualAssets write the complete Yahoo symbol. If the symbol is correct, wait for the next refresh." `
+                -Example "@{ Ticker = `"VWCE.MI`"; AvgCost = 120.50; Qty = 10 }    # VWCE on Borsa Italiana"
+        }
+        if ($staleQuoteInfo.Count -gt 0) {
+            $rows = @($staleQuoteInfo.Keys | Sort-Object | ForEach-Object {
+                    $age = [TimeSpan]::FromSeconds([double]$staleQuoteInfo[$_].AgeSeconds)
+                    "- ${_}: price from $([math]::Ceiling($age.TotalMinutes)) minute(s) ago"
+                })
+            $reason = if ($liveQuoteFailure) { $liveQuoteFailure } else { "Yahoo Finance did not return these symbols in the latest request." }
+            Add-DataIssue -Key "stale-quotes" -Title "Some prices are old (not updated at this refresh)" `
+                -Cause "$reason`nThe last price received earlier is used instead:`n$($rows -join "`n")" `
+                -Effect "Value, P/L and Day change of these assets may differ from the market." `
+                -Fix "Check your internet connection; pfpeek retries at the next refresh. If it keeps happening, restart it to open a new Yahoo session." `
+                -Example "Test the connection from PowerShell:`nTest-NetConnection query2.finance.yahoo.com -Port 443"
+        }
         $customData = @{}
         $rawCustomData = @{}
         $intradayData = @{}
@@ -2155,11 +3681,18 @@ while ($true) {
         $priceSeriesByTicker = @{}
 
         foreach ($r in $parallelResults) {
-            foreach ($warning in $r.Warnings) { Write-Warning $warning }
+            foreach ($warning in $r.Warnings) { $downloadFailures.Add($warning) }
             $t = $r.Ticker
-            if ($r.AlignedIntraday) { $intradayData[$t] = $r.AlignedIntraday }
+            if (-not $currencyByTicker.ContainsKey($t)) { continue }
+            $rate = $exchangeRates[$currencyByTicker[$t]]
+            if ($null -eq $rate) { continue }
+            if ($r.AlignedIntraday) {
+                $intradayData[$t] = [double[]]@($r.AlignedIntraday | ForEach-Object { [double]$_ * $rate.Current })
+                $intradayData[$t][0] = [double]$r.AlignedIntraday[0] * $rate.Previous
+            }
             if ($r.CustomCloses -and $r.CustomTimestamps) {
-                $priceSeriesByTicker[$t] = @{ Timestamps = $r.CustomTimestamps; Closes = $r.CustomCloses }
+                $convertedHistory = Convert-HistoryToEuro -Timestamps $r.CustomTimestamps -Prices $r.CustomCloses -ExchangeRate $rate
+                $priceSeriesByTicker[$t] = @{ Timestamps = $r.CustomTimestamps; Closes = $convertedHistory }
                 $rawCustomData[$t] = $priceSeriesByTicker[$t]
             }
 
@@ -2175,7 +3708,7 @@ while ($true) {
             }
         }
         if ($null -ne $referenceSeries) {
-            $customTimestamps = [long[]]$referenceSeries.Timestamps
+            $customTimestamps = [long[]]@($referenceSeries.Timestamps | Where-Object { $_ -ge $customStartUnix })
             foreach ($asset in $assets) {
                 if ($rawCustomData.ContainsKey($asset.Ticker)) {
                     $series = $rawCustomData[$asset.Ticker]
@@ -2188,6 +3721,35 @@ while ($true) {
             }
         }
 
+        $benchmarkIndex = $null
+        if ($useCsvPortfolio -and $benchmarkWeights.Count -gt 0 -and $cashHistory.Count -gt 0) {
+            try {
+                $benchmarkStart = [math]::Min($customStartUnix, [long]$cashHistory[0].DateUnix) - 10 * 86400
+                $benchmarkSeries = @{}
+                foreach ($ticker in $benchmarkWeights.Keys) {
+                    $benchmarkSeries[$ticker] = Get-YahooEuroDailySeries -Ticker $ticker -StartUnix $benchmarkStart -NowUnix $nowUnix -WebSession $webSession
+                }
+                $benchmarkIndex = Get-BenchmarkIndex -Series $benchmarkSeries -Weights $benchmarkWeights
+            }
+            catch {
+                Add-DataIssue -Key "benchmark" -Title "The benchmark prices could not be downloaded" `
+                    -Cause "$($benchmarkWeights.Keys -join ', '): $($_.Exception.Message)" `
+                    -Effect "The benchmark view (key B) is not available. The report is not affected." `
+                    -Fix "Check the symbol on https://finance.yahoo.com and the 'benchmark' setting, or wait for the next refresh." `
+                    -Example '{ "benchmark": "VWCE.MI" }'
+            }
+        }
+
+        if ($downloadFailures.Count -gt 0) {
+            $rows = @($downloadFailures | Select-Object -First 10 | ForEach-Object { "- $_" })
+            if ($downloadFailures.Count -gt 10) { $rows += "- ... and $($downloadFailures.Count - 10) more" }
+            Add-DataIssue -Key "downloads" -Title "Some Yahoo Finance downloads failed" `
+                -Cause ($rows -join "`n") `
+                -Effect "The charts of the affected assets may be missing or flat, and TWRR may show N/A." `
+                -Fix "Usually a temporary network or Yahoo rate-limit problem: wait for the next refresh. If one ticker always fails, check its symbol on https://finance.yahoo.com." `
+                -Example "https://finance.yahoo.com/quote/VWCE.MI"
+        }
+
         $portfolioPrevCloseValue = 0
         foreach ($asset in $assets) {
             $quote = if ($quotesBySymbol.ContainsKey($asset.Ticker)) { $quotesBySymbol[$asset.Ticker] } else { $null }
@@ -2195,16 +3757,38 @@ while ($true) {
                 $prevPrice = [double]$quote.regularMarketPreviousClose
                 $portfolioPrevCloseValue += ($prevPrice * [double]$asset.Qty)
             }
-            else {
-                $portfolioPrevCloseValue += ([double]$asset.AvgCost * [double]$asset.Qty)
-            }
         }
 
+        Export-YahooResponseCache -Path $yahooCachePath
     }
     catch {
-        Write-Warning "Yahoo Finance refresh failed: $_"
-        Write-Warning "Keeping the script running; another attempt will start in $refreshCountdown minute(s)."
-        Wait-ForRefresh -Deadline (Get-Date).AddMinutes($refreshCountdown)
+        $retryTime = (Get-Date).AddMinutes($refreshCountdown).ToString('HH:mm')
+        Add-DataIssue -Key "refresh-failed" -Severity Error -Title "Data could not be downloaded from Yahoo Finance" `
+            -Cause "$($_.Exception.Message)" `
+            -Effect "No report can be shown. pfpeek keeps running and retries at $retryTime." `
+            -Fix "Check your internet connection, proxy or firewall. If Yahoo answers 'Too Many Requests', wait a few minutes before restarting." `
+            -Example "Test the connection from PowerShell:`nTest-NetConnection query2.finance.yahoo.com -Port 443"
+        $script:renderedTitle = "Portfolio performance $((Get-Date).ToString('dd/MM/yyyy HH:mm'))"
+        $renderFailure = {
+            Write-Host "$script:renderedTitle " -ForegroundColor White -NoNewline
+            $style = Get-SeverityStyle (Get-HighestIssueSeverity)
+            Write-Host $style.Hint -ForegroundColor $style.Color
+            Write-Host "No data to show: the download failed. Next attempt at $retryTime."
+            $size = Get-ConsoleDimensions
+            if ($null -ne $size) {
+                $script:lastRenderedConsoleWidth = $size.Width
+                $script:lastRenderedConsoleHeight = $size.Height
+            }
+        }
+        if ($batchMode) {
+            Write-IssueReport -Issues @(Get-DataIssues) -Width $consoleWidth
+            $batchExitCode = 1
+            break
+        }
+        Set-AppTitle "pfpeek $([char]::ConvertFromUtf32(0x26AA)) no data, retry at $retryTime $((Get-SeverityStyle 'Error').Icon)"
+        Clear-Host
+        & $renderFailure
+        if (Wait-ForRefresh -Deadline (Get-Date).AddMinutes($refreshCountdown) -OnResize $renderFailure) { break }
         continue
     }
 
@@ -2225,6 +3809,7 @@ while ($true) {
             $consoleWidth = $renderSize.Width
             $consoleHeight = $renderSize.Height
         }
+        $compactLayout = $false
         $script:lastRenderedConsoleWidth = $consoleWidth
         $script:lastRenderedConsoleHeight = $consoleHeight
         $targetChartWidth = $consoleWidth - 2
@@ -2239,17 +3824,25 @@ while ($true) {
 
         $missingCustomTickers = @($assets | Where-Object { -not $customData.ContainsKey($_.Ticker) } | ForEach-Object { $_.Ticker })
         if ($missingCustomTickers.Count -gt 0) {
-            Write-Warning "Custom chart: no historical 'Since $startDateConfig' data returned for: $($missingCustomTickers -join ', '). Their contribution falls back to a flat AvgCost line."
+            Add-DataIssue -Key "custom-chart" -Title "No price history for: $($missingCustomTickers -join ', ')" `
+                -Cause "Yahoo Finance returned no daily prices since $startDateConfig for these assets." `
+                -Effect "In the 'since $startDateConfig' chart they count as a constant value (your average cost), so the chart is flatter than reality." `
+                -Fix "Wait for the next refresh. If it persists, check on https://finance.yahoo.com that the symbol has historical data." `
+                -Example "https://finance.yahoo.com/quote/VWCE.MI/history"
         }
 
         # TWRR draws on $priceSeriesByTicker, which covers every ticker EVER traded
         # (open positions AND ones since fully closed out) - not just $assets - since
         # closed positions still contributed real value while they were held.
-        $allTradedFullTickers = @($positions.Keys | Where-Object { $positions[$_].BoughtQty -gt 0 } | ForEach-Object { "$_$tickerSuffix" })
+        $allTradedFullTickers = @($positions.Keys | Where-Object { $positions[$_].BoughtQty -gt 0 } | ForEach-Object { Get-YahooTicker -Ticker $_ -Suffix $tickerSuffix })
         $missingTwrrTickers = @($allTradedFullTickers | Where-Object { -not $priceSeriesByTicker.ContainsKey($_) })
         $skipTwrrDueToMissingData = $false
         if ($missingTwrrTickers.Count -gt 0) {
-            Write-Warning "TWRR: no historical 'Since $startDateConfig' data returned for: $($missingTwrrTickers -join ', ') (open or since-closed positions). Reconstructed historical portfolio values will miss/understate their contribution; TWRR output will be skipped to avoid misleading results."
+            Add-DataIssue -Key "twrr-history" -Title "TWRR needs price history that is missing" `
+                -Cause "No daily prices since $startDateConfig for: $($missingTwrrTickers -join ', ') (held now or sold later). TWRR values the portfolio at past dates, so it needs every traded asset." `
+                -Effect "TWRR is shown as N/A instead of a misleading number." `
+                -Fix "Wait for the next refresh. Delisted or renamed assets may have no history on Yahoo: check the symbol on https://finance.yahoo.com." `
+                -Example "https://finance.yahoo.com/quote/VWCE.MI/history"
             $skipTwrrDueToMissingData = $true
         }
 
@@ -2289,6 +3882,7 @@ while ($true) {
         $portfolio = [System.Collections.Generic.List[object]]::new()
         $totalCost = 0
         $totalValue = 0
+        $returnValue = 0
         $totalDayChange = 0
 
         foreach ($asset in $assets) {
@@ -2297,7 +3891,7 @@ while ($true) {
 
             $currentPrice = [double]$quote.regularMarketPrice
             $prevClose = [double]$quote.regularMarketPreviousClose
-            $displayName = $quote.longName
+            $displayName = if ($quote.longName) { $quote.longName } elseif ($quote.shortName) { $quote.shortName } else { $asset.Ticker }
 
             $cost = [double]$asset.AvgCost * [double]$asset.Qty
             $value = $currentPrice * [double]$asset.Qty
@@ -2310,6 +3904,7 @@ while ($true) {
 
             $totalCost += $cost
             $totalValue += $value
+            if ($csvMetricsAvailable -and $manualOnlyTickers -notcontains $asset.Ticker) { $returnValue += $value }
             $totalDayChange += $dayChangeTotal
 
             $portfolio.Add([PSCustomObject]@{
@@ -2330,58 +3925,23 @@ while ($true) {
         $totalChangePct = if ($totalCost -ne 0) { ($totalChange / $totalCost) * 100 } else { 0 }
         $totalDayChangePct = if (($totalValue - $totalDayChange) -ne 0) { ($totalDayChange / ($totalValue - $totalDayChange)) * 100 } else { 0 }
 
-        # ============================================================
-        # TWRR CALCULATION (computed before $cashflows is mutated below for MWRR)
-        # ============================================================
-        $twrr = $null
-        if ($csvMetricsAvailable -and -not $skipTwrrDueToMissingData) {
-            $currentCashValue = Get-CashBalanceAtUnix ((New-Object DateTimeOffset ([DateTime]::Today)).ToUnixTimeSeconds()) $cashHistory
-            $twrr = Get-TwrrRobust $cashflows $qtyHistory $priceSeriesByTicker $tickerSuffix $customStartUnix ($totalValue + $currentCashValue) ([DateTime]::Today) $cashHistory
-        }
-        # ============================================================
-
-        # ============================================================
-        # CORRECTED MWRR CALCULATION
-        # Add the FINAL portfolio value as a positive cash flow
-        # (as if liquidating the entire portfolio at today's value)
-        # ============================================================
         $mwrr = $null
+        $twrr = $null
         if ($csvMetricsAvailable) {
-            $cashflows.Add([PSCustomObject]@{ 
-                    Date   = [DateTime]::Today
-                    Amount = $totalValue   # POSITIVE: money coming IN to investor
-                })
-            $mwrr = Get-XirrRobust $cashflows
-        }
-        # ============================================================
-
-        # --- NUMBER FORMATTING HELPER (Thousand separator "." and fixed decimals) ---
-        function Format-NumberLocalized ($value, $decimals = 2) {
-            if ($null -eq $value) { return "" }
-            $fmt = "F" + $decimals
-            $formatted = ([double]$value).ToString($fmt, [System.Globalization.CultureInfo]::InvariantCulture)
-            $parts = $formatted.Split('.')
-            $intPart = $parts[0]
-            if ($parts.Count -gt 1) {
-                return "$intPart,$($parts[1])"
+            $currentCashValue = Get-CashBalanceAtUnix ((New-Object DateTimeOffset ([DateTime]::Today)).ToUnixTimeSeconds()) $cashHistory
+            $returnsAvailable = $returnsHaveCompleteTransactions -and $missingQuotes.Count -eq 0
+            $returns = Get-PortfolioReturns -Cashflows $cashflows -QtyHistory $qtyHistory -PriceSeriesByTicker $priceSeriesByTicker `
+                -TickerSuffix $tickerSuffix -WindowStartUnix $customStartUnix -EndValue ($returnValue + $currentCashValue) `
+                -EndDate ([DateTime]::Today) -CashHistory $cashHistory -Available $returnsAvailable -TwrrAvailable (-not $skipTwrrDueToMissingData)
+            $twrr = $returns.TWRR
+            $mwrr = $returns.MWRR
+            if ($returnsAvailable -and $null -eq $mwrr) {
+                Add-DataIssue -Key "mwrr-calculation" -Title "MWRR could not be calculated" `
+                    -Cause "The deposits, withdrawals and current value do not give a solvable rate of return (for example there is no deposit, or everything has the same sign)." `
+                    -Effect "MWRR is shown as N/A." `
+                    -Fix "Check that your deposits and withdrawals are all in the CSV files." `
+                    -Example "03-08-2024;03-08-2024;Conferimento con bonifico;;;;Deposit;;1000,00;;EUR;"
             }
-            return $intPart
-        }
-
-        # --- QUANTITY FORMATTING HELPER ---
-        # Integer quantities are printed as plain integers (with thousand separators).
-        # Non-integer quantities (e.g. fractional crypto holdings like 0.001197) would
-        # be meaningless rounded to 0 decimals, so they're printed as the integer part
-        # followed by ",~" to signal "has a non-zero fractional part" without taking up
-        # the extra column width a full decimal expansion would need.
-        function Format-QtyLocalized ($value) {
-            if ($null -eq $value) { return "" }
-            $doubleValue = [double]$value
-            if ($doubleValue -eq [math]::Truncate($doubleValue)) {
-                return Format-NumberLocalized $doubleValue 0
-            }
-            $intPartStr = ([math]::Truncate($doubleValue)).ToString("N0", [System.Globalization.CultureInfo]::InvariantCulture)
-            return "$intPartStr,~"
         }
 
         # --- CONSOLE PRINTING (BUFFERED OUTPUT TO PREVENT FLICKER) ---
@@ -2435,7 +3995,7 @@ while ($true) {
             # sizing pass and the fallback disable check further down, so it adapts to any console
             # width and any asset name length instead of a hardcoded width->height mapping.
             return [pscustomobject]@{
-                Enabled     = $true
+                Enabled     = -not $script:hideAssetGraphs
                 GraphWidth  = $script:AssetGraphWidth
                 GraphGap    = $script:AssetGraphGap
                 GraphHeight = $null
@@ -2520,19 +4080,19 @@ while ($true) {
         # the sizing logic having to guess it from console-width bands alone) ---
         if ($csvMetricsAvailable) {
 
-            $totalGainAllTime = $totalValue + $totalWithdrawn - $totalDeposited
+            $totalGainAllTime = $returnValue + $currentCashValue + $totalWithdrawn - $totalDeposited
             $costRatio = Get-CostRatio -TotalGainAllTime $totalGainAllTime -TotalRealizedGain $totalRealizedGain `
                 -TotalExpenses $totalExpensesSustained -TotalDeposited $totalDeposited -TotalCost $totalCost
             $costRatioStr = if ($null -ne $costRatio) { "$(Format-NumberLocalized $costRatio 2)%" } else { "N/A" }
             $firstInvestStr = if ($firstInvestmentDate) { $firstInvestmentDate.ToString('dd/MM/yyyy') } else { "N/A" }
             $latestTradeStr = if ($latestTradeDate) { $latestTradeDate.ToString('dd/MM/yyyy') } else { "N/A" }
 
-            $totExpStr = Format-NumberLocalized $totalExpensesSustained 2
-            $totComStr = Format-NumberLocalized $totalCommissions 2
-            $totStampStr = Format-NumberLocalized $totalStampDuty 2
-            $totTaxStr = Format-NumberLocalized $totalWithholdingTaxes 2
-            $totDepStr = Format-NumberLocalized $totalDeposited 2
-            $totWithStr = Format-NumberLocalized $totalWithdrawn 2
+            $totExpStr = Format-Amount $totalExpensesSustained
+            $totComStr = Format-Amount $totalCommissions
+            $totStampStr = Format-Amount $totalStampDuty
+            $totTaxStr = Format-Amount $totalWithholdingTaxes
+            $totDepStr = Format-Amount $totalDeposited
+            $totWithStr = Format-Amount $totalWithdrawn
 
             $m2 = "${Gray}Trades:${Reset} ${White}${buyCount} buy & ${sellCount} sell${Reset}"
             $m3 = "${Gray}Positions:${Reset} ${White}${totalOpenPositions} open & ${totalClosedPositions} closed${Reset}"
@@ -2541,7 +4101,7 @@ while ($true) {
             $m6 = "${Gray}Deposited:${Reset} ${White}$totDepStr${Reset}  ${Gray}Withdrawn:${Reset} ${White}$totWithStr${Reset}"
 
             $realizedGainSign = if ($totalRealizedGain -lt 0) { "-" } else { "" }
-            $realizedGainStr = $realizedGainSign + (Format-NumberLocalized ([math]::Abs($totalRealizedGain)) 2)
+            $realizedGainStr = $realizedGainSign + (Format-Amount ([math]::Abs($totalRealizedGain)))
             $realizedGainColor = Get-TrendColor $totalRealizedGain
             $m7 = "Realized: ${realizedGainColor}$(Get-TrendArrow $totalRealizedGain) ${realizedGainStr}${Reset}"
 
@@ -2558,20 +4118,179 @@ while ($true) {
             $n = $name.ToUpper()
 
             if ($t -match "GLD" -or $n -match "GOLD" -or $n -match "COMMODITY" -or $n -match "PHYSICAL") {
-                return @{ Label = " COMM "; Color = "$ESC[43;30m" }
+                return @{ Label = " COMM "; Color = "$ESC[43;30m"; Foreground = "$ESC[33m" }
             }
             if ($t -match "XEON" -or $t -match "LEON" -or $n -match "OVERNIGHT" -or $n -match "LIQUIDITY" -or $n -match "MONEY MARKET") {
-                return @{ Label = " MMKT "; Color = "$ESC[100;97m" }
+                return @{ Label = " MMKT "; Color = "$ESC[100;97m"; Foreground = "$ESC[37m" }
             }
             if ($t -match "EM35" -or $n -match "BOND" -or $n -match "TREASURY" -or $n -match "GOVT" -or $n -match "CORP" -or $n -match "OBBL") {
-                return @{ Label = " BOND "; Color = "$ESC[44;97m" }
+                return @{ Label = " BOND "; Color = "$ESC[44;97m"; Foreground = "$ESC[94m" }
             }
             if ($t -match "BITCOIN" -or $t -match "BTC" -or $n -match "BITCOIN" -or $n -match "BTC" -or $n -match "CRYPTO") {
-                return @{ Label = " CRYP "; Color = "$ESC[46;97m" }
+                return @{ Label = " CRYP "; Color = "$ESC[46;97m"; Foreground = "$ESC[96m" }
             }
     
-            return @{ Label = " EQTY "; Color = "$ESC[41;97m" }
+            return @{ Label = " EQTY "; Color = "$ESC[41;97m"; Foreground = "$ESC[91m" }
         }
+
+        # --- LOG APPEND: TSV log with header row creation if missing ---
+        if (-not $script:isResizeRedraw) {
+            try {
+                $logPath = Join-Path $targetLogDir "pfpeek-history.tsv"
+                $ic = [System.Globalization.CultureInfo]::InvariantCulture
+
+                $logStats = [ordered]@{
+                    TotalValue        = $totalValue.ToString('F2', $ic)
+                    TotalCost         = $totalCost.ToString('F2', $ic)
+                    TotalChange       = $totalChange.ToString('F2', $ic)
+                    TotalChangePct    = $totalChangePct.ToString('F2', $ic)
+                    TotalDayChange    = $totalDayChange.ToString('F2', $ic)
+                    TotalDayChangePct = $totalDayChangePct.ToString('F2', $ic)
+                    StaleQuoteTickers = (@($staleQuoteInfo.Keys | Sort-Object) -join ',')
+                    MissingQuoteTickers = ($missingQuotes -join ',')
+                    TWRRPct           = if ($csvMetricsAvailable -and $null -ne $twrr) { ($twrr * 100).ToString('F2', $ic) } else { "" }
+                    MWRRPct           = if ($csvMetricsAvailable -and $null -ne $mwrr) { ($mwrr * 100).ToString('F2', $ic) } else { "" }
+                    ExpensesTotal     = if ($csvMetricsAvailable) { $totalExpensesSustained.ToString('F2', $ic) } else { "" }
+                    ExpensesOfGainPct = if ($csvMetricsAvailable -and $null -ne $costRatio) { $costRatio.ToString('F2', $ic) } else { "" }
+                    Commissions       = if ($csvMetricsAvailable) { $totalCommissions.ToString('F2', $ic) } else { "" }
+                    StampDuty         = if ($csvMetricsAvailable) { $totalStampDuty.ToString('F2', $ic) } else { "" }
+                    CapitalGainTaxes  = if ($csvMetricsAvailable) { $totalWithholdingTaxes.ToString('F2', $ic) } else { "" }
+                    BuyTrades         = if ($csvMetricsAvailable) { $buyCount } else { "" }
+                    SellTrades        = if ($csvMetricsAvailable) { $sellCount } else { "" }
+                    OpenPositions     = if ($csvMetricsAvailable) { $totalOpenPositions } else { $assets.Count }
+                    ClosedPositions   = if ($csvMetricsAvailable) { $totalClosedPositions } else { "" }
+                    FirstInvestDate   = if ($csvMetricsAvailable -and $firstInvestmentDate) { $firstInvestmentDate.ToString('dd/MM/yyyy') } else { "" }
+                    LatestTradeDate   = if ($csvMetricsAvailable -and $latestTradeDate) { $latestTradeDate.ToString('dd/MM/yyyy') } else { "" }
+                    DaysInvested      = if ($csvMetricsAvailable) { $investmentDurationFormatted } else { "" }
+                    Deposited         = if ($csvMetricsAvailable) { $totalDeposited.ToString('F2', $ic) } else { "" }
+                    Withdrawn         = if ($csvMetricsAvailable) { $totalWithdrawn.ToString('F2', $ic) } else { "" }
+                    RealizedGain      = if ($csvMetricsAvailable) { $totalRealizedGain.ToString('F2', $ic) } else { "" }
+                }
+
+                $logTimestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+                Add-PortfolioLogEntry -Path $logPath -Stats $logStats -Timestamp $logTimestamp
+            }
+            catch {
+                Add-DataIssue -Key "log-write" -Title "The log file could not be written" `
+                    -Cause "Writing '$logPath' failed: $($_.Exception.Message)" `
+                    -Effect "The values of this refresh are not saved in the history log." `
+                    -Fix "Close programs that keep the file open (for example Excel), check the permissions, or change `$logFolder." `
+                    -Example '$logFolder = $env:TEMP'
+            }
+        }
+
+        # --- SNAPSHOT (for exports), ALLOCATION AND BENCHMARK ---
+        $holdings = @(foreach ($item in $portfolio) {
+                [pscustomobject]@{
+                    Ticker   = $item.Ticker
+                    Category = (Get-AssetCategory $item.Ticker $item.Name).Label.Trim()
+                    Value    = $item.Value
+                    Price    = $item.CurrentPrice
+                }
+            })
+        $plan = Get-AllocationPlan -Holdings $holdings -Targets $targets -Tolerance $tolerancePoints -Contribution $script:contribution
+
+        $periodRows = @()
+        $sameFlows = $null
+        $returnEndValue = $returnValue + $currentCashValue
+        if ($null -ne $benchmarkIndex) {
+            $periodRows = @(Get-BenchmarkPeriods -Index $benchmarkIndex -Cashflows $cashflows -QtyHistory $qtyHistory `
+                    -PriceSeriesByTicker $priceSeriesByTicker -TickerSuffix $tickerSuffix -CashHistory $cashHistory `
+                    -EndValue $returnEndValue -EndDate ([DateTime]::Today) -Available ($returnsAvailable -and -not $skipTwrrDueToMissingData))
+            if ($returnsAvailable) {
+                $sameFlows = Get-BenchmarkSameFlows -Index $benchmarkIndex -Cashflows $cashflows -EndDate ([DateTime]::Today)
+            }
+        }
+
+        $script:lastSnapshot = [pscustomobject]@{
+            Timestamp  = Get-Date
+            Totals     = [pscustomobject]@{
+                Value = $totalValue; Cost = $totalCost; PL = $totalChange; PLPct = $totalChangePct
+                DayChange = $totalDayChange; DayChangePct = $totalDayChangePct
+                TWRRPct = if ($null -ne $twrr) { $twrr * 100 } else { $null }
+                MWRRPct = if ($null -ne $mwrr) { $mwrr * 100 } else { $null }
+                Deposited = $totalDeposited; Withdrawn = $totalWithdrawn; Expenses = $totalExpensesSustained; RealizedGain = $totalRealizedGain
+            }
+            Positions  = @(for ($i = 0; $i -lt $portfolio.Count; $i++) {
+                    $item = $portfolio[$i]
+                    [pscustomobject]@{
+                        Ticker = $item.Ticker; Name = $item.Name; Category = $holdings[$i].Category
+                        Quantity = [double]$item.Qty; AvgCost = [double]$item.AvgCost; Price = $item.CurrentPrice
+                        Currency = [string]$currencyByTicker[$item.Ticker]
+                        Value = $item.Value; WeightPct = if ($totalValue -ne 0) { $item.Value / $totalValue * 100 } else { 0 }
+                        Cost = [double]$item.AvgCost * [double]$item.Qty; PL = $item.Gain; PLPct = $item.GainPct
+                        DayChange = $item.DayChangeTotal; DayChangePct = $item.DayChangePct
+                        Stale = [bool]($staleQuoteInfo -and $staleQuoteInfo.ContainsKey($item.Ticker))
+                    }
+                })
+            Allocation = $plan.Rows
+            Benchmark  = [pscustomobject]@{
+                Weights = $benchmarkWeights
+                Periods = @($periodRows | ForEach-Object { [pscustomobject]@{ Period = $_.Period; From = $_.From.ToString('yyyy-MM-dd'); Portfolio = $_.Portfolio; Benchmark = $_.Benchmark } })
+                SameFlows = $sameFlows
+            }
+            Issues     = @(Get-DataIssues | Select-Object Severity, Title, Cause)
+        }
+
+        if ($script:viewMode -eq "Allocation" -or $script:viewMode -eq "Benchmark") {
+            $viewName = if ($script:viewMode -eq "Allocation") { "Portfolio allocation" } else { "Benchmark comparison" }
+            $viewLines = if ($script:viewMode -eq "Allocation") {
+                Get-AllocationView -Plan $plan -Tolerance $tolerancePoints -Contribution $script:contribution
+            }
+            else {
+                Get-BenchmarkView -Weights $benchmarkWeights -Periods $periodRows -SameFlows $sameFlows -PortfolioValue $returnEndValue -PortfolioMwrr $mwrr
+            }
+            $script:renderedTitle = "$viewName $((Get-Date).ToString('dd/MM/yyyy HH:mm'))"
+            $severity = Get-HighestIssueSeverity
+            $header = Get-ReportHeader -Title $script:renderedTitle -Width $consoleWidth -Severity $severity
+            $viewLegend = Get-KeyLegend -Width $consoleWidth -View $script:viewMode
+            $overwideView = @($viewLines | Where-Object { (Get-VisibleLength $_) -ge $consoleWidth }).Count -gt 0
+            if ($overwideView -or ($viewLines.Count + $viewLegend.Count + 5) -gt $consoleHeight) {
+                $compactLines = [System.Collections.Generic.List[string]]::new()
+                $compactLines.Add($viewName)
+                if ($script:viewMode -eq "Allocation") {
+                    if (-not $plan.HasTargets) { $compactLines.Add("No targets set.") }
+                    foreach ($row in $plan.Rows) {
+                        $rowText = "$($row.Key): $(Format-NumberLocalized $row.CurrentPct 1)%"
+                        if ($plan.HasTargets) { $rowText += " / $(Format-NumberLocalized $row.TargetPct 1)% target" }
+                        $compactLines.Add($rowText)
+                    }
+                }
+                else {
+                    if ($periodRows.Count -eq 0) { $compactLines.Add("Benchmark data unavailable.") }
+                    else { $compactLines.Add("Portfolio / benchmark") }
+                    foreach ($row in $periodRows) {
+                        $portfolioPct = if ($null -eq $row.Portfolio) { "N/A" } else { "$(Format-NumberLocalized ($row.Portfolio * 100) 2)%" }
+                        $benchmarkPct = if ($null -eq $row.Benchmark) { "N/A" } else { "$(Format-NumberLocalized ($row.Benchmark * 100) 2)%" }
+                        $compactLines.Add("$($row.Period): $portfolioPct / $benchmarkPct")
+                    }
+                }
+                $viewLegend = if ($script:viewMode -eq "Allocation") {
+                    @("${White}C${Gray} contribution  ${ESC}[91mEsc${Gray} back${Reset}")
+                }
+                else { @("${ESC}[91mEsc${Gray} back${Reset}") }
+                $availableViewRows = [math]::Max(1, $consoleHeight - 4)
+                $hiddenViewRows = $compactLines.Count -gt $availableViewRows
+                $viewLines = @($compactLines | Select-Object -First ($availableViewRows - [int]$hiddenViewRows) | ForEach-Object {
+                        if ($_.Length -ge $consoleWidth) { $_.Substring(0, $consoleWidth - 4) + "..." } else { $_ }
+                    })
+                if ($hiddenViewRows) { $viewLines += "... enlarge for more" }
+            }
+            $viewText = "$ESC[2J$ESC[H$header`n" + ($viewLines -join "`n") +
+                "`n" + ($viewLegend -join "`n")
+            if ($script:statusMessage) {
+                $viewStatus = $script:statusMessage
+                if ($viewStatus.Length -ge $consoleWidth) { $viewStatus = $viewStatus.Substring(0, $consoleWidth - 4) + "..." }
+                $viewText += "`n$viewStatus"
+            }
+            if (-not $script:batchMode) { Clear-Host }
+            Write-Host $viewText -NoNewline
+            Set-AppTitle (Get-AppTitle -DayChange $totalDayChange -DayChangePct $totalDayChangePct `
+                    -ShowValues ($showValuesInTitle -and -not $script:hideAmounts) -Severity $severity -Updated $dataTime)
+            return
+        }
+
+        $portfolio = @(Get-SortedPortfolio -Portfolio $portfolio.ToArray() -SortName $script:sortNames[$script:sortIndex])
 
         # Fixed footprint values for the per-asset sparkline: see $script:AssetGraphWidth /
         # $script:AssetGraphGap declared with Get-AssetSparklineLayout above. The actual width/height
@@ -2599,21 +4318,21 @@ while ($true) {
             $cat = Get-AssetCategory $item.Ticker $item.Name
             $labelFormatted = "$($cat.Color)$($cat.Label)$Reset"
 
-            $qtyStr = Format-QtyLocalized $item.Qty
-            $avgCostStr = Format-NumberLocalized $item.AvgCost 2
-            $priceStr = Format-NumberLocalized $item.CurrentPrice 2
-            $valStr = Format-NumberLocalized $item.Value 2
-            $weightStr = Format-NumberLocalized $weight 2
+            $qtyStr = if ($script:hideAmounts) { "***" } else { Format-TableCell $item.Qty (Format-QtyLocalized $item.Qty) }
+            $avgCostStr = Format-TableCell $item.AvgCost (Format-NumberLocalized $item.AvgCost 2)
+            $priceStr = Format-TableCell $item.CurrentPrice (Format-NumberLocalized $item.CurrentPrice 2)
+            $valStr = if ($script:hideAmounts) { "***" } else { Format-TableCell $item.Value (Format-NumberLocalized $item.Value 2) }
+            $weightStr = Format-TableCell $weight (Format-NumberLocalized $weight 2)
 
             $gainPctSign = if ($item.GainPct -gt 0) { "+" } else { "" }
             $dayPctSign = if ($item.DayChangePct -gt 0) { "+" } else { "" }
             $gainSign = if ($item.Gain -lt 0) { "-" } else { "" }
             $daySign = if ($item.DayChangeTotal -lt 0) { "-" } else { "" }
 
-            $gainStr = $gainSign + (Format-NumberLocalized ([math]::Abs($item.Gain)) 2)
-            $gainPctStr = $gainPctSign + (Format-NumberLocalized $item.GainPct 2)
-            $dayStr = $daySign + (Format-NumberLocalized ([math]::Abs($item.DayChangeTotal)) 2)
-            $dayPctStr = $dayPctSign + (Format-NumberLocalized $item.DayChangePct 2)
+            $gainStr = if ($script:hideAmounts) { "***" } else { Format-TableCell $item.Gain ($gainSign + (Format-NumberLocalized ([math]::Abs($item.Gain)) 2)) }
+            $gainPctStr = Format-TableCell $item.GainPct ($gainPctSign + (Format-NumberLocalized $item.GainPct 2))
+            $dayStr = if ($script:hideAmounts) { "***" } else { Format-TableCell $item.DayChangeTotal ($daySign + (Format-NumberLocalized ([math]::Abs($item.DayChangeTotal)) 2)) }
+            $dayPctStr = Format-TableCell $item.DayChangePct ($dayPctSign + (Format-NumberLocalized $item.DayChangePct 2))
 
             $graphColor = Get-TrendColor $item.DayChangeTotal
 
@@ -2789,25 +4508,104 @@ while ($true) {
             }
         }
 
-        $quoteStatusSegments = [System.Collections.Generic.List[string]]::new()
-        if ($staleQuoteInfo.Count -gt 0 -or $missingQuotes.Count -gt 0) {
-            $quoteStatusSegments.Add("${Orange}QUOTE DATA:${Reset}")
-            foreach ($ticker in @($staleQuoteInfo.Keys | Sort-Object)) {
-                $age = [TimeSpan]::FromSeconds([double]$staleQuoteInfo[$ticker].AgeSeconds)
-                $ageLabel = if ($age.TotalDays -ge 1) {
-                    "{0:0}d" -f $age.TotalDays
-                }
-                elseif ($age.TotalHours -ge 1) {
-                    "{0:0}h" -f $age.TotalHours
-                }
-                else {
-                    "{0:0}m" -f [math]::Ceiling($age.TotalMinutes)
-                }
-                $quoteStatusSegments.Add("${Orange}STALE${Reset} ${White}${ticker}${Reset} (${ageLabel})")
+        $missingIntradayTickers = @($assets | Where-Object {
+                -not $intradayData.ContainsKey($_.Ticker) -or
+                @($intradayData[$_.Ticker] | Where-Object { -not [double]::IsNaN([double]$_) }).Count -eq 0
+            } | ForEach-Object { $_.Ticker })
+        if ($missingIntradayTickers.Count -gt 0) {
+            Add-DataIssue -Key "intraday" -Title "No price data for today for: $($missingIntradayTickers -join ', ')" `
+                -Cause "Yahoo Finance returned no prices during today's session for these assets (market closed, holiday, very illiquid asset or failed download)." `
+                -Effect "Their small 'today' graph is empty and the 'Performance today' chart is incomplete." `
+                -Fix "Nothing to do on a closed market. Otherwise wait for the next refresh." `
+                -Example "https://finance.yahoo.com/quote/VWCE.MI"
+        }
+        $foreignCurrencies = @($currencyByTicker.Values | Where-Object { $_ -cne "EUR" } | Sort-Object -Unique)
+        if ($foreignCurrencies.Count -gt 0) {
+            $foreignTickers = @($assets | Where-Object { $currencyByTicker[$_.Ticker] -and $currencyByTicker[$_.Ticker] -cne "EUR" } | ForEach-Object { "$($_.Ticker) ($($currencyByTicker[$_.Ticker]))" })
+            Add-DataIssue -Key "currency" -Severity Note -Title "How foreign currencies are converted to euros" `
+                -Cause "These assets are quoted in another currency: $($foreignTickers -join ', ')." `
+                -Effect "'Intraday FX' means the exchange rate during the day. pfpeek does not follow it: every point of today's chart is converted with the latest exchange rate (only the starting point uses the previous close rate), so the chart does not show how the currency moved hour by hour.`nFor assets listed in `$manualAssets, the average cost you typed is also converted at today's rate, not at the rate of the day you bought: their P/L ignores currency gains or losses since the purchase." `
+                -Fix "Nothing is broken. For an exact P/L of an asset in `$manualAssets, record the purchase in movimentiAggiuntivi.csv with the euros you really paid (plus the matching deposit) and remove it from `$manualAssets." `
+                -Example "15-01-2025;17-01-2025;Conferimento con bonifico;;;;Deposit for BTC;;104,50;;EUR;`n15-01-2025;17-01-2025;Acquisto;BTC-USD;;;Bought elsewhere;0,001197;-104,50;;EUR;"
+        }
+        if ($csvMetricsAvailable -and $totalCommissions -gt 0) {
+            Add-DataIssue -Key "commissions" -Severity Note -Title "Commissions are not included in the P/L of each position" `
+                -Cause "The Directa CSV does not say which purchase or sale a commission belongs to." `
+                -Effect "P/L of the positions is slightly better than the real one. Commissions are shown in the expense summary at the bottom." `
+                -Fix "Nothing to do." `
+                -Example "P/L 100,00 with commissions of 5,00 means a net result of 95,00."
+        }
+        if ($csvMetricsAvailable -and $manualOnlyTickers.Count -gt 0) {
+            Add-DataIssue -Key "manual-assets" -Severity Note -Title "TWRR and MWRR exclude: $($manualOnlyTickers -join ', ')" `
+                -Cause "These assets come from `$manualAssets and have no transactions (dates and amounts), which returns require." `
+                -Effect "They are included in Value and P/L, but not in TWRR and MWRR." `
+                -Fix "To include them, record their purchases in movimentiAggiuntivi.csv (with the matching deposits) and remove them from `$manualAssets." `
+                -Example "15-01-2025;17-01-2025;Conferimento con bonifico;;;;Deposit for BTC;;104,50;;EUR;`n15-01-2025;17-01-2025;Acquisto;BTC-USD;;;Bought elsewhere;0,001197;-104,50;;EUR;"
+        }
+
+        if ($script:forceCompactReport) {
+            $script:renderedTitle = "Portfolio performance $((Get-Date).ToString('dd/MM/yyyy HH:mm'))"
+            $severity = Get-HighestIssueSeverity
+            $lines = [System.Collections.Generic.List[string]]::new()
+            $lines.Add((Get-ReportHeader -Title $script:renderedTitle -Width $consoleWidth -Severity $severity))
+            $dayAmount = if ($script:hideAmounts) { "***" } else { Format-NumberLocalized $totalDayChange 2 }
+            $dayPercent = Format-NumberLocalized $totalDayChangePct 2
+            $lines.Add("Daily: $(Get-TrendColor $totalDayChange)$dayAmount ($dayPercent%)$Reset")
+
+            $assetLines = [System.Collections.Generic.List[string]]::new()
+            foreach ($item in $portfolio) {
+                $category = Get-AssetCategory $item.Ticker $item.Name
+                $amount = if ($script:hideAmounts) { "***" } else { Format-NumberLocalized $item.DayChangeTotal 2 }
+                $percent = Format-NumberLocalized $item.DayChangePct 2
+                $assetLines.Add("$($category.Foreground)$($item.Ticker)${Reset}  Day: $(Get-TrendColor $item.DayChangeTotal)$amount ($percent%)${Reset}")
             }
-            foreach ($ticker in $missingQuotes) {
-                $quoteStatusSegments.Add("${Red}MISSING${Reset} ${White}${ticker}${Reset}")
+            foreach ($asset in $assets) {
+                if (@($portfolio | Where-Object { $_.Ticker -eq $asset.Ticker }).Count -eq 0) {
+                    $category = Get-AssetCategory $asset.Ticker $asset.Ticker
+                    $assetLines.Add("$($category.Foreground)$($asset.Ticker)${Reset}  Day: N/A")
+                }
             }
+
+            $legendLines = if ($script:batchMode) { @() } else { @(Get-KeyLegend -Width $consoleWidth) }
+            $remaining = $consoleHeight - 1 - $lines.Count - $assetLines.Count
+            $minimumHeight = $lines.Count + $assetLines.Count + 2
+            if ($remaining -lt 1) {
+                Show-ConsoleSizeWarning -RequiredWidth $minWidth -RequiredHeight $minimumHeight
+                & $renderScreen
+                return
+            }
+            $showLegend = ($remaining -ge (1 + $legendLines.Count)) -and
+                (@($legendLines | Where-Object { (Get-VisibleLength $_) -ge $consoleWidth }).Count -eq 0)
+            if ($legendLines.Count -gt 0) {
+                $firstLegend = [regex]::Replace($legendLines[0], "\x1b\[[0-9;]*m", "")
+                if ($firstLegend -notmatch "Period:.*Sort:") { $showLegend = $false }
+            }
+            if ($showLegend) { $remaining -= $legendLines.Count }
+            $chartHeight = [math]::Min(3, $remaining)
+            foreach ($row in @(Get-BrailleSparkline -values $portfolioIntradayFiltered -height $chartHeight -targetWidth $targetChartWidth -visibleRatio $intradayRatio)) {
+                $lines.Add(" $(Get-TrendColor $totalDayChange)$row$Reset")
+            }
+            foreach ($line in $assetLines) { $lines.Add($line) }
+            if ($showLegend) { foreach ($line in $legendLines) { $lines.Add($line) } }
+            $tooWide = @($lines | Where-Object { (Get-VisibleLength $_) -ge $consoleWidth })
+            if ($tooWide.Count -gt 0) {
+                $needed = ($tooWide | ForEach-Object { Get-VisibleLength $_ } | Measure-Object -Maximum).Maximum + 1
+                Show-ConsoleSizeWarning -RequiredWidth $needed -RequiredHeight $minimumHeight
+                & $renderScreen
+                return
+            }
+            $outputText = "$ESC[2J$ESC[H" + ($lines -join "`n")
+            if ($script:batchMode) {
+                if (-not $Once) { return }
+                $outputText = $outputText.Replace("$ESC[2J$ESC[H", "")
+            }
+            else { Clear-Host }
+            $script:lastRenderedConsoleWidth = $consoleWidth
+            $script:lastRenderedConsoleHeight = $consoleHeight
+            Write-Host $outputText -NoNewline
+            Set-AppTitle (Get-AppTitle -DayChange $totalDayChange -DayChangePct $totalDayChangePct `
+                    -ShowValues ($showValuesInTitle -and -not $script:hideAmounts) -Severity $severity -Updated $dataTime)
+            return
         }
 
         # --- FIXED ROWS & CHART HEIGHT CALCULATION ---
@@ -2817,22 +4615,24 @@ while ($true) {
         $fixedRows = 0
         # Graphs block:
         $fixedRows += 4 # Performance today header + Prev/Now + timeline + separator
-        $fixedRows += 3 # Performance since header + timeline + separator
+        if (-not $compactLayout) { $fixedRows += 3 } # Performance since header + timeline + separator
         # Summary block:
         $fixedRows += 2 # Minimum, when console is wide enough and $useCsvPortfolio=$false
         if ($csvMetricsAvailable) {
+            if ($compactLayout) {
+                $fixedRows += 1
+            }
+            else {
             # Measured (not guessed) row count: replays the exact same wrapping the E-bis section
             # further below will use to print $m2..$m9, so the reserved space always matches reality
             # - including when it wraps to more than 1 line per group at narrow console widths.
             $summaryGroup1Rows = Get-WrappedSegmentRowCount -Segments @(" $m2", $m3, $m4, $m5, $m6) -ConsoleWidth $consoleWidth -Separator "  " -ContinuationIndent " "
             $summaryGroup2Rows = Get-WrappedSegmentRowCount -Segments @(" $m7", "  $m8", "= $m9") -ConsoleWidth $consoleWidth -Separator " " -ContinuationIndent "                       "
             $fixedRows += $summaryGroup1Rows + $summaryGroup2Rows
+            }
         }
         elseif (-not $csvMetricsAvailable) {
             if ($consoleWidth -lt 95 ) { $fixedRows += 1 }
-        }
-        if ($quoteStatusSegments.Count -gt 0) {
-            $fixedRows += Get-WrappedSegmentRowCount -Segments $quoteStatusSegments.ToArray() -ConsoleWidth $consoleWidth -Separator "  " -ContinuationIndent " "
         }
         # Assets table block: use the actual final row count from the shared break points.
         $assetRowsPerItem = if ($assetRenderInfos.Count -gt 0) {
@@ -2847,21 +4647,37 @@ while ($true) {
         }
         # Some space for elaborated PS Prompts at the bottom of the screen:
         $fixedRows += 2
+        # Footer: the separator takes the place of the last blank asset row, the legend is extra.
+        $legendLines = if ($script:batchMode) { @() } else { Get-KeyLegend -Width $consoleWidth }
+        $fixedRows += $legendLines.Count
 
         $availableHeightForCharts = $consoleHeight - $fixedRows
         if ($assets.Count -gt 0 -and $availableHeightForCharts -lt (2 * $minChartHeight)) {
             $fixedRows -= $assets.Count
             $omitAssetSeparators = $true
+            if (-not $script:batchMode) { $fixedRows += 1 }
             $availableHeightForCharts = $consoleHeight - $fixedRows
         }
         $calculatedChartHeight = [math]::Max($minChartHeight, [int][math]::Floor($availableHeightForCharts / 2))
+
+        # Period of the historical chart (key P)
+        $periodName = $script:periodNames[$script:periodIndex]
+        $chartTimestamps = $customTimestamps
+        $chartValues = $portfolioCustom
+        if ($periodName -ne "All" -and $null -ne $customTimestamps -and $customTimestamps.Count -eq $portfolioCustom.Count) {
+            $first = Get-PeriodStartIndex -Timestamps $customTimestamps -Period $periodName -Today ([DateTime]::Today)
+            $chartTimestamps = [long[]]@($customTimestamps[$first..($customTimestamps.Count - 1)])
+            $chartValues = [System.Collections.Generic.List[double]]::new()
+            for ($i = $first; $i -lt $portfolioCustom.Count; $i++) { $chartValues.Add($portfolioCustom[$i]) }
+        }
 
         # Chart Generation with Dynamic Height
         $intradayChartRows = Get-BrailleSparkline -values $portfolioIntradayFiltered -height $calculatedChartHeight -targetWidth $targetChartWidth -visibleRatio $intradayRatio
         $intradayTimelineRow = Get-IntradayTimelineRow -targetWidth $targetChartWidth
 
-        $customChartRows = Get-BrailleSparkline -values $portfolioCustom -height $calculatedChartHeight -targetWidth $targetChartWidth -Filled
-        $customTimelineRow = Get-YearlyTimelineRow -timestamps $customTimestamps -targetWidth $targetChartWidth
+        $customChartRows = Get-BrailleSparkline -values $chartValues -height $calculatedChartHeight -targetWidth $targetChartWidth -Filled
+        $customTimelineRow = if ($periodName -in "1M") { Get-TimelineRow -timestamps $chartTimestamps -targetWidth $targetChartWidth }
+        else { Get-YearlyTimelineRow -timestamps $chartTimestamps -targetWidth $targetChartWidth }
 
         $outputBuffer = [System.Text.StringBuilder]::new()
 
@@ -2869,10 +4685,9 @@ while ($true) {
 
         # A. INTRADAY Chart Block
         $script:renderedTitle = "Portfolio performance $((Get-Date).ToString('dd/MM/yyyy HH:mm'))"
-        $null = $outputBuffer.AppendLine("${White}${script:renderedTitle}${Reset}")
-        if ($quoteStatusSegments.Count -gt 0) {
-            Write-WrappedSegments -OutputBuffer $outputBuffer -Segments $quoteStatusSegments.ToArray() -ConsoleWidth $consoleWidth -Separator "  " -ContinuationIndent " "
-        }
+        # The hint placeholder is filled in at the end, once all issues are known.
+        $hintPlaceholder = "{pfpeek-issue-hint}"
+        $null = $outputBuffer.AppendLine($hintPlaceholder)
 
         $intraFirstVal = $portfolioPrevCloseValue
         $intraLastVal = if ($portfolioIntradayFiltered.Count -gt 0) { $portfolioIntradayFiltered[-1] } else { 0 }
@@ -2892,7 +4707,11 @@ while ($true) {
 
         $cleanNowStr = "Now: " + $deltaValueStr + " (" + $cleanPctStr + ")"
 
-        $labelPrev = "Prev: " + (Format-NumberLocalized $intraFirstVal 2)
+        if ($script:hideAmounts) {
+            $deltaValueStr = "***"
+            $cleanNowStr = "Now: " + $deltaValueStr + " (" + $cleanPctStr + ")"
+        }
+        $labelPrev = "Prev: " + (Format-Amount $intraFirstVal)
         $labelNow = "Now: " + "${deltaColor}${deltaValueStr}${Reset}" + " (" + $pctFormatted + ")"
 
         $consoleXNow = [int][math]::Round($intradayRatio * ($targetChartWidth - 1))
@@ -2917,16 +4736,19 @@ while ($true) {
         $null = $outputBuffer.AppendLine("-" * $consoleWidth)
 
         # D. Custom Historical Chart Block
-        $null = $outputBuffer.AppendLine("${White}Portfolio performance since ${startDateConfig}${Reset}")
-        $cFirstVal = if ($portfolioCustom.Count -gt 0) { $portfolioCustom[0] } else { 0 }
-        $cLastVal = if ($portfolioCustom.Count -gt 0) { $portfolioCustom[-1] } else { 0 }
-        $cChartColor = Get-TrendColor ($cLastVal - $cFirstVal)
+        if (-not $compactLayout) {
+            $periodText = if ($periodName -eq "All") { "since ${startDateConfig}" } else { "- last $periodName" -replace 'last YTD', 'year to date' }
+            $null = $outputBuffer.AppendLine("${White}Current holdings at historical prices $periodText${Reset}")
+            $cFirstVal = if ($chartValues.Count -gt 0) { $chartValues[0] } else { 0 }
+            $cLastVal = if ($chartValues.Count -gt 0) { $chartValues[-1] } else { 0 }
+            $cChartColor = Get-TrendColor ($cLastVal - $cFirstVal)
 
-        foreach ($row in $customChartRows) {
-            $null = $outputBuffer.AppendLine(" ${cChartColor}${row}${Reset}")
+            foreach ($row in $customChartRows) {
+                $null = $outputBuffer.AppendLine(" ${cChartColor}${row}${Reset}")
+            }
+            $null = $outputBuffer.AppendLine(" ${Gray}${customTimelineRow}${Reset}")
+            $null = $outputBuffer.AppendLine("=" * $consoleWidth)
         }
-        $null = $outputBuffer.AppendLine(" ${Gray}${customTimelineRow}${Reset}")
-        $null = $outputBuffer.AppendLine("=" * $consoleWidth)
 
         # E. Summary Row
         $dcColor = Get-TrendColor $totalDayChange
@@ -2938,7 +4760,9 @@ while ($true) {
             $twrrSign = if ($twrrPctVal -gt 0) { "+" } else { "" }
             $twrrStr = "TWRR: ${twrrColor}${twrrSign}$(Format-NumberLocalized $twrrPctVal 2)% ${Reset}annual"
         }
-        else {
+        elseif ($csvMetricsAvailable) {
+            $twrrStr = "TWRR: N/A"
+        } else {
             $twrrStr = ""
         }
 
@@ -2948,7 +4772,9 @@ while ($true) {
             $mwrrSign = if ($mwrrPctVal -gt 0) { "+" } else { "" }
             $mwrrStr = "MWRR: ${mwrrColor}${mwrrSign}$(Format-NumberLocalized $mwrrPctVal 2)% ${Reset}annual"
         }
-        else {
+        elseif ($csvMetricsAvailable) {
+            $mwrrStr = "MWRR: N/A"
+        } else {
             $mwrrStr = ""
         }
 
@@ -2957,70 +4783,33 @@ while ($true) {
         $totChangeSign = if ($totalChange -lt 0) { "-" } else { "" }
         $totChangePctSign = if ($totalChangePct -gt 0) { "+" } else { "" }
 
-        $totDayChangeStr = $totDayChangeSign + (Format-NumberLocalized ([math]::Abs($totalDayChange)) 2)
+        $totDayChangeStr = $totDayChangeSign + (Format-Amount ([math]::Abs($totalDayChange)))
         $totDayChangePctStr = $totDayChangePctSign + (Format-NumberLocalized $totalDayChangePct 2)
-        $totChangeStr = $totChangeSign + (Format-NumberLocalized ([math]::Abs($totalChange)) 2)
+        $totChangeStr = $totChangeSign + (Format-Amount ([math]::Abs($totalChange)))
         $totChangePctStr = $totChangePctSign + (Format-NumberLocalized $totalChangePct 2)
-        $totValueStr = Format-NumberLocalized $totalValue 2
-        $totCostStr = Format-NumberLocalized $totalCost 2
+        $totValueStr = Format-Amount $totalValue
+        $totCostStr = Format-Amount $totalCost
 
         $s1 = "Day change: ${dcColor}$(Get-TrendArrow $totalDayChange) $totDayChangeStr ($totDayChangePctStr%)$Reset"
         $s2 = $twrrStr
         $s3 = $mwrrStr
-        $s4 = "P/L: ${tcColor}$(Get-TrendArrow $totalChange) $totChangeStr ($totChangePctStr%)${Reset} = ${Gray}Value ${White}$totValueStr${Reset} - ${Gray}Cost ${White}$totCostStr${Reset}"
+        $s4 = "P/L: ${tcColor}$(Get-TrendArrow $totalChange) $totChangeStr ($totChangePctStr%)${Reset} = ${Gray}Value EUR ${White}$totValueStr${Reset} - ${Gray}Cost EUR ${White}$totCostStr${Reset}"
 
-        Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $s1 ", " $s2 ", " $s3 ", " $s4", "$s5") -ConsoleWidth $consoleWidth -Separator " " -ContinuationIndent ""
+        if ($compactLayout) {
+            Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $s1") -ConsoleWidth $consoleWidth -Separator " " -ContinuationIndent ""
+        }
+        else {
+            Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $s1 ", " $s2 ", " $s3 ", " $s4", "$s5") -ConsoleWidth $consoleWidth -Separator " " -ContinuationIndent ""
 
-        # E-bis. Portfolio Metrics (Responsive layout)
-        if ($csvMetricsAvailable) {
-            Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $m2", $m3, $m4, $m5, $m6) -ConsoleWidth $consoleWidth -Separator "  " -ContinuationIndent " "
-            Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $m7", "  $m8", "= $m9") -ConsoleWidth $consoleWidth -Separator " " -ContinuationIndent "                       "
+            # E-bis. Portfolio Metrics (Responsive layout)
+            if ($csvMetricsAvailable) {
+                Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $m2", $m3, $m4, $m5, $m6) -ConsoleWidth $consoleWidth -Separator "  " -ContinuationIndent " "
+                Write-WrappedSegments -OutputBuffer $outputBuffer -Segments @(" $m7", "  $m8", "= $m9") -ConsoleWidth $consoleWidth -Separator " " -ContinuationIndent "                       "
+            }
         }
 
 
         $null = $outputBuffer.AppendLine("-" * $consoleWidth)
-
-        # --- LOG APPEND: TSV log with header row creation if missing ---
-        if (-not $script:isResizeRedraw) {
-            try {
-                $logPath = Join-Path $targetLogDir "pfpeek-log.tsv"
-                $ic = [System.Globalization.CultureInfo]::InvariantCulture
-
-                $logStats = [ordered]@{
-                    TotalValue        = $totalValue.ToString('F2', $ic)
-                    TotalCost         = $totalCost.ToString('F2', $ic)
-                    TotalChange       = $totalChange.ToString('F2', $ic)
-                    TotalChangePct    = $totalChangePct.ToString('F2', $ic)
-                    TotalDayChange    = $totalDayChange.ToString('F2', $ic)
-                    TotalDayChangePct = $totalDayChangePct.ToString('F2', $ic)
-                    StaleQuoteTickers = (@($staleQuoteInfo.Keys | Sort-Object) -join ',')
-                    MissingQuoteTickers = ($missingQuotes -join ',')
-                    TWRRPct           = if ($csvMetricsAvailable -and $null -ne $twrr) { ($twrr * 100).ToString('F2', $ic) } else { "" }
-                    MWRRPct           = if ($csvMetricsAvailable -and $null -ne $mwrr) { ($mwrr * 100).ToString('F2', $ic) } else { "" }
-                    ExpensesTotal     = if ($csvMetricsAvailable) { $totalExpensesSustained.ToString('F2', $ic) } else { "" }
-                    ExpensesOfGainPct = if ($csvMetricsAvailable -and $null -ne $costRatio) { $costRatio.ToString('F2', $ic) } else { "" }
-                    Commissions       = if ($csvMetricsAvailable) { $totalCommissions.ToString('F2', $ic) } else { "" }
-                    StampDuty         = if ($csvMetricsAvailable) { $totalStampDuty.ToString('F2', $ic) } else { "" }
-                    CapitalGainTaxes  = if ($csvMetricsAvailable) { $totalWithholdingTaxes.ToString('F2', $ic) } else { "" }
-                    BuyTrades         = if ($csvMetricsAvailable) { $buyCount } else { "" }
-                    SellTrades        = if ($csvMetricsAvailable) { $sellCount } else { "" }
-                    OpenPositions     = if ($csvMetricsAvailable) { $totalOpenPositions } else { $assets.Count }
-                    ClosedPositions   = if ($csvMetricsAvailable) { $totalClosedPositions } else { "" }
-                    FirstInvestDate   = if ($csvMetricsAvailable -and $firstInvestmentDate) { $firstInvestmentDate.ToString('dd/MM/yyyy') } else { "" }
-                    LatestTradeDate   = if ($csvMetricsAvailable -and $latestTradeDate) { $latestTradeDate.ToString('dd/MM/yyyy') } else { "" }
-                    DaysInvested      = if ($csvMetricsAvailable) { $investmentDurationFormatted } else { "" }
-                    Deposited         = if ($csvMetricsAvailable) { $totalDeposited.ToString('F2', $ic) } else { "" }
-                    Withdrawn         = if ($csvMetricsAvailable) { $totalWithdrawn.ToString('F2', $ic) } else { "" }
-                    RealizedGain      = if ($csvMetricsAvailable) { $totalRealizedGain.ToString('F2', $ic) } else { "" }
-                }
-
-                $logTimestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-                Add-PortfolioLogEntry -Path $logPath -Stats $logStats -Timestamp $logTimestamp
-            }
-            catch {
-                Write-Warning "WARNING: Unable to write log row to ${logPath}: $_"
-            }
-        }
 
         foreach ($renderInfo in $assetRenderInfos) {
             $graphRows = @()
@@ -3045,21 +4834,80 @@ while ($true) {
             if (-not $omitAssetSeparators) { $null = $outputBuffer.AppendLine("") }
         }
 
-        $outputText = $outputBuffer.ToString()
+        if (-not $script:batchMode) {
+            if (-not $omitAssetSeparators) { $outputBuffer.Length -= [Environment]::NewLine.Length }
+            $null = $outputBuffer.AppendLine("=" * $consoleWidth)
+            if ($script:statusMessage) {
+                $status = $script:statusMessage
+                if ($status.Length -ge $consoleWidth) { $status = $status.Substring(0, $consoleWidth - 1) }
+                $null = $outputBuffer.AppendLine("${Gray}$status${Reset}")
+            }
+            else {
+                foreach ($line in $legendLines) { $null = $outputBuffer.AppendLine($line) }
+            }
+        }
+
+        $severity = Get-HighestIssueSeverity
+        $header = Get-ReportHeader -Title $script:renderedTitle -Width $consoleWidth -Severity $severity
+        $outputText = $outputBuffer.ToString().Replace($hintPlaceholder, $header)
         $requiredHeight = [math]::Max(1, [regex]::Matches($outputText, "`n").Count + 1)
         $requiredWidth = [math]::Max($minWidth, $consoleWidth)
         $currentSize = Get-ConsoleDimensions
         if ($null -eq $currentSize) { throw "Unable to determine console dimensions before rendering." }
-        if ($currentSize.Width -lt $requiredWidth -or $currentSize.Height -lt $requiredHeight) {
-            Show-ConsoleSizeWarning -RequiredWidth $requiredWidth -RequiredHeight $requiredHeight
-            $currentSize = Get-ConsoleDimensions
-            if ($null -eq $currentSize) { throw "Unable to determine console dimensions after resizing." }
+        $overwide = @($outputText -split "`r?`n" | Where-Object { (Get-VisibleLength $_) -gt $consoleWidth }).Count -gt 0
+        if (-not $script:batchMode -and ($currentSize.Width -lt $requiredWidth -or $currentSize.Height -lt $requiredHeight -or $overwide)) {
+            $oldRedraw = $script:isResizeRedraw
+            $script:isResizeRedraw = $true
+            try {
+                if (-not $script:hideAssetGraphs) { $script:hideAssetGraphs = $true }
+                else { $script:forceCompactReport = $true }
+                & $renderScreen
+            }
+            finally {
+                $script:hideAssetGraphs = $false
+                $script:forceCompactReport = $false
+                $script:isResizeRedraw = $oldRedraw
+            }
+            return
         }
         $script:lastRenderedConsoleWidth = $currentSize.Width
         $script:lastRenderedConsoleHeight = $currentSize.Height
+        if ($script:batchMode) {
+            if (-not $Once) { return }
+            # Print after the prompt instead of clearing the screen.
+            $outputText = $outputText.Replace("$ESC[2J$ESC[H", "")
+        }
+        # Clear only now, so the previous report stays on screen while data is refreshing.
+        else { Clear-Host }
         Write-Host $outputText -NoNewline
+        Set-AppTitle (Get-AppTitle -DayChange $totalDayChange -DayChangePct $totalDayChangePct `
+                -ShowValues ($showValuesInTitle -and -not $script:hideAmounts) -Severity (Get-HighestIssueSeverity) -Updated $dataTime)
     }
 
+    $dataTime = $quoteDataTime
     & $renderScreen
-    Wait-ForRefresh -Deadline (Get-Date).AddMinutes($refreshCountdown) -OnResize $renderScreen
+    if ($batchMode) {
+        if ($Export) {
+            try {
+                if ($null -eq $script:lastSnapshot) { throw "No data to export." }
+                $saved = Export-PfPeekSnapshot -Snapshot $script:lastSnapshot -Format $Export -Directory $script:exportDirectory
+                Write-Host "Snapshot saved to $saved"
+            }
+            catch {
+                Write-Warning "Export failed: $($_.Exception.Message)"
+                $batchExitCode = 1
+            }
+        }
+        foreach ($issue in @(Get-DataIssues | Where-Object { $_.Severity -ne "Note" })) {
+            Write-Host "$($issue.Severity.ToUpper()): $($issue.Title)" -ForegroundColor (Get-SeverityStyle $issue.Severity).Color
+        }
+        break
+    }
+    if (Wait-ForRefresh -Deadline (Get-Date).AddMinutes($refreshCountdown) -OnResize $renderScreen) { break }
 }
+}
+finally {
+    Restore-ProgressView
+    if ($null -ne $originalTitle) { Set-AppTitle $originalTitle }
+}
+if ($batchExitCode -ne 0) { exit $batchExitCode }
