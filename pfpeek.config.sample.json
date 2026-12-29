@@ -9,8 +9,11 @@
   "exportFolder": "exported",
   "showValuesInTitle": true,
   "hideAmounts": true,
-  "targets": { "EQTY": 80, "MMKT": 15, "COMM": 5 },
-  "tolerancePoints": 2,
-  "contribution": 0,
-  "benchmark": { "VWCE.MI": 100 }
+  "targets": { "EQTY": "80%", "BOND": "10%", "MMKT": "5000", "COMM": "5%" },
+  "_targetsExample": "Use strings such as 1234 for fixed EUR targets, and 15% for percentages.",
+  "tolerancePoints": 5,
+  "contribution": 500,
+  "benchmark": { "VWCE.MI": 85, "EM35.MI": 15 },
+  "categoryOverrides": {},
+  "_categoryOverridesExample": { "ETH-USD": "CRYP", "EXAMPLE.MI": "BOND" }
 }

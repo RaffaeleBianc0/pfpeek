@@ -18,14 +18,16 @@
         * Braille-based sparkline charts for intraday and long-term performance.
         * Comprehensive financial metrics including XIRR/MWRR, expenses, and trades breakdown.
         * Yahoo Finance responses are cached in pfpeek-yahoo-cache.xml beside
-          the script for the configured refresh interval, including on manual
-          refresh; retries and stale or missing quote warnings remain available.
+          the script for the configured refresh interval. Manual refresh downloads
+          again when the cache file or an individual cached response is over
+          30 seconds old.
         * Amounts are masked on startup unless hideAmounts is explicitly false.
         * Portfolio metrics and quote quality saved to pfpeek-history.tsv.
           Existing pfpeek-log.tsv files are left untouched; rename one to
           pfpeek-history.tsv before starting to continue its history.
         * EUR conversion for foreign-currency quotes; intraday FX and manual
           asset cost conversions use the latest rate, not acquisition-time FX.
+          Exported prices use EUR; QuoteCurrency records the original currency.
         * Returns cover CSV transactions only; extra manual assets without
           transactions are excluded. Purchase/sale P/L excludes separately
           recorded commissions, which are reported in the expense summary.
@@ -33,18 +35,24 @@
           negative, transaction types are unsupported, or quotes are missing.
         * Data problems are flagged in the header (red: errors, yellow: warnings,
           cyan: notes only); press H to open a window that explains each cause,
-          effect and fix with an example. Press Esc to quit.
+          effect and fix with an example. Press Q to quit; Esc goes back or quits.
         * The window title summarizes today's change (amount optional, see
           $showValuesInTitle), data time and an icon for data problems.
-        * Allocation by category or ticker with targets, drift, amounts to
-          buy/sell and a buy-only plan for new money (key A, then C).
+        * Allocation by category or ticker with percentage or fixed EUR targets,
+          coloured categories, percentage drift, amounts to buy/sell and a
+          buy-only plan (key A, then C; inverted grey while entering the contribution).
         * Benchmark comparison (default VWCE.MI, or a weighted mix): returns over
           1M, 6M, YTD, 1Y and since start, plus the value the same deposits and
-          withdrawals would have today (key B).
+          withdrawals would have today (key B). Portfolio commissions and taxes
+          are excluded by adding them back as uninvested cash. Benchmark flows
+          use the last close before each transaction day.
         * Allocation and benchmark views display their available shortcuts.
+          Active shortcuts use inverted grey with their initial in white.
+          The benchmark view connects and overlays time-weighted portfolio
+          performance (green above the benchmark, red below) and the benchmark
+          in white; P selects the chart period.
         * CSV/JSON snapshots (key E or -Export) saved as
           exported\pfpeek-export-yyyyMMdd-HHmmss.*, and one-off report (-Once).
-        * During a refresh the previous report stays visible under the progress bar.
         * Optional settings file, so the script does not need to be edited.
 
     KEYS:
@@ -52,7 +60,7 @@
         S sort positions      M hide/show amounts
         A allocation          B benchmark
         E export CSV+JSON     H help
-        Esc back / quit
+        Q quit                Esc back / quit
 
     COMMAND LINE:
         .\pfpeek.ps1                      interactive report
@@ -65,20 +73,19 @@
         csvPath, manualTransactionsCsv, useCsvPortfolio, tickerSuffix,
         manualAssets, assetsSorting, refreshMinutes, startDate, logFolder,
         exportFolder, showValuesInTitle, hideAmounts, targets, tolerancePoints,
-        contribution, benchmark. All optional; they override the script values.
+        contribution, benchmark, categoryOverrides. All optional; they override
+        the script values. categoryOverrides maps Yahoo tickers to EQTY, BOND,
+        MMKT, COMM or CRYP and takes precedence over automatic classification.
+        Targets accept "85%" for percentages, and "1234"
+        for fixed EUR amounts. Mixed targets use percentages of total holdings;
+        their sum need not equal the current portfolio value.
 
-    WHAT'S NEW IN v2:
-        * Refreshes periodically.
-        * Layout adapts to smaller consoles / bigger fonts.
-        * The report adapts to small consoles, first hiding per-ticker charts,
-          then retaining the Daily chart and each ticker's Daily values.
-        * Yahoo requests report clearer failures, retry transient errors with bounded backoff, and reuse cached quotes when available.
-        * Stale and missing quotes are flagged in the report, explained in the H window and recorded in the TSV log.
+    WHAT'S NEW IN v2.22:
+        * Connect benchmark and portfolio chart points into continuous lines.
 
 .NOTES
     AUTHOR:      Raffaele Bianco, GitHub Copilot, Claude, Gemini
-    VERSION:     2.12 (2026-12-29)
-    VERSIONING:  every change to this script increases VERSION by 0.01.
+    VERSION:     2.22 (2026-12-29)
     BLOG POST:   https://www.raffaelebianco.it/blog/p/pfpeek/
     GITHUB REPO: https://github.com/RaffaeleBianc0/pfpeek
 #>
@@ -345,6 +352,24 @@ function Import-YahooResponseCache {
     catch {
         $script:yahooResponseCache.Clear()
         Write-Warning "Cannot read Yahoo cache '$Path': $($_.Exception.Message). Data will be downloaded again."
+    }
+}
+
+function Reset-YahooCacheForManualRefresh {
+    param([string]$Path, [datetime]$Now = (Get-Date))
+
+    $file = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($null -eq $file -or ($Now.ToUniversalTime() - $file.LastWriteTimeUtc).TotalSeconds -gt 30) {
+        $script:yahooResponseCache.Clear()
+        return
+    }
+    foreach ($item in $script:yahooResponseCache.GetEnumerator()) {
+        $entry = $item.Value
+        if ($null -eq $entry -or $entry.FetchedAt -isnot [datetime] -or
+            ($Now - $entry.FetchedAt).TotalSeconds -gt 30 -or $entry.FetchedAt -gt $Now) {
+            $removed = $null
+            [void]$script:yahooResponseCache.TryRemove($item.Key, [ref]$removed)
+        }
     }
 }
 
@@ -635,18 +660,23 @@ function Get-LinesFromBreaks {
     return , $layout.Lines
 }
 
+function Test-ItalianNumber {
+    param([string]$Text)
+    return $Text.Trim() -match '^[+-]?(?:(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?|,\d+)$'
+}
+
 function ConvertTo-ItalianDouble {
     param([AllowNull()][string]$Text)
 
     if ([string]::IsNullOrWhiteSpace($Text)) { return 0.0 }
     $clean = $Text.Trim().Replace(".", "").Replace(",", ".")
     $value = 0.0
-    if (-not [double]::TryParse(
+    if (-not (Test-ItalianNumber $Text) -or -not [double]::TryParse(
             $clean,
             [System.Globalization.NumberStyles]::Any,
             [System.Globalization.CultureInfo]::InvariantCulture,
             [ref]$value
-        )) {
+        ) -or [double]::IsNaN($value) -or [double]::IsInfinity($value)) {
         throw "Invalid Italian-formatted number: '$Text'."
     }
     return $value
@@ -657,7 +687,7 @@ function ConvertTo-ItalianDecimal {
     if ([string]::IsNullOrWhiteSpace($Text)) { return [decimal]0 }
     $clean = $Text.Trim().Replace(".", "").Replace(",", ".")
     $value = [decimal]0
-    if (-not [decimal]::TryParse($clean, [System.Globalization.NumberStyles]::Number, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) {
+    if (-not (Test-ItalianNumber $Text) -or -not [decimal]::TryParse($clean, [System.Globalization.NumberStyles]::Number, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) {
         throw "Invalid Italian-formatted decimal: '$Text'."
     }
     return $value
@@ -1508,6 +1538,7 @@ function Read-ConsoleCommand {
             $key = [Console]::ReadKey($true).Key
             $mapped = switch ([string]$key) {
                 "Escape" { "Exit" }
+                "Q" { "Quit" }
                 "H" { "Help" }
                 "R" { "Refresh" }
                 "P" { "Period" }
@@ -1518,7 +1549,7 @@ function Read-ConsoleCommand {
                 "C" { "Contribution" }
                 "E" { "Export" }
             }
-            if ($mapped -and $command -ne "Exit") { $command = $mapped }
+            if ($mapped -eq "Quit" -or ($mapped -and $command -notin "Exit", "Quit")) { $command = $mapped }
         }
     }
     catch { return $null } # redirected input or a host without keyboard access
@@ -1737,7 +1768,19 @@ function Wait-ForRefresh {
             $redraw = $false
             if ($command -eq "Help") { $redraw = [bool](& $OnHelp) }
             elseif ($command) {
-                $action = & $OnCommand $command
+                $editingContribution = $command -eq "Contribution" -and $script:viewMode -eq "Allocation"
+                try {
+                    if ($editingContribution) {
+                        $script:editingContribution = $true
+                        if ($null -ne $OnResize) {
+                            $script:isResizeRedraw = $true
+                            try { & $OnResize | Out-Host }
+                            finally { $script:isResizeRedraw = $false }
+                        }
+                    }
+                    $action = & $OnCommand $command
+                }
+                finally { if ($editingContribution) { $script:editingContribution = $false } }
                 if ($action -eq "Exit" -or $action -eq "Refresh") {
                     Set-RefreshCountdownDisplay -Clear
                     return ($action -eq "Exit")
@@ -1807,7 +1850,7 @@ function Show-ConsoleSizeWarning {
             $rawUi.CursorPosition = New-Object System.Management.Automation.Host.Coordinates($promptX, ($windowPosition.Y + $firstRow + 2))
             Write-Host $prompt -ForegroundColor DarkGray -NoNewline
         }
-        if ((Read-ConsoleCommand) -eq "Exit") {
+        if ((Read-ConsoleCommand) -in "Exit", "Quit") {
             Clear-Host
             exit
         }
@@ -1818,6 +1861,7 @@ function Show-ConsoleSizeWarning {
 # --- CONFIGURATION FILE ------------------------------------------------------
 
 $script:assetCategories = "EQTY", "BOND", "MMKT", "COMM", "CRYP"
+$script:categoryOverrides = @{}
 
 # Reads pfpeek.config.json. Problems that make the file unusable throw; a wrong optional section
 # (targets, benchmark) or an unknown key is reported in Warnings and ignored.
@@ -1854,7 +1898,8 @@ function Import-PfPeekConfig {
             }
             { $_ -in "tolerancePoints", "contribution" } {
                 $number = 0.0
-                if (-not [double]::TryParse([string]$value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or $number -lt 0) {
+                if (-not [double]::TryParse([string]$value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or
+                    [double]::IsNaN($number) -or [double]::IsInfinity($number) -or $number -lt 0) {
                     throw "'$name' must be a number not below zero."
                 }
                 $settings[$name] = $number
@@ -1871,6 +1916,20 @@ function Import-PfPeekConfig {
                 try { $settings[$name] = ConvertTo-BenchmarkWeights -Value $value }
                 catch { $warnings.Add("'benchmark' is ignored: $($_.Exception.Message)") }
             }
+            "categoryOverrides" {
+                try {
+                    if ($value -isnot [System.Management.Automation.PSCustomObject]) { throw "it must be an object mapping tickers to categories." }
+                    $overrides = @{}
+                    foreach ($entry in $value.PSObject.Properties) {
+                        if ([string]::IsNullOrWhiteSpace($entry.Name) -or $entry.Value -isnot [string] -or $entry.Value -notin $script:assetCategories) {
+                            throw "each ticker must map to EQTY, BOND, MMKT, COMM or CRYP."
+                        }
+                        $overrides[$entry.Name.Trim()] = $entry.Value.ToUpperInvariant()
+                    }
+                    $settings[$name] = $overrides
+                }
+                catch { $warnings.Add("'categoryOverrides' is ignored: $($_.Exception.Message)") }
+            }
             default { $warnings.Add("'$name' is not a known setting.") }
         }
     }
@@ -1886,7 +1945,8 @@ function ConvertTo-PercentTable {
     $total = 0.0
     foreach ($property in $Value.PSObject.Properties) {
         $percent = 0.0
-        if (-not [double]::TryParse([string]$property.Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$percent) -or $percent -lt 0) {
+        if (-not [double]::TryParse([string]$property.Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$percent) -or
+            [double]::IsNaN($percent) -or [double]::IsInfinity($percent) -or $percent -lt 0) {
             throw "the percentage of '$($property.Name)' is not a valid number."
         }
         $table[$property.Name] = $percent
@@ -1899,7 +1959,25 @@ function ConvertTo-PercentTable {
 function ConvertTo-TargetTable {
     param($Value)
 
-    $table = ConvertTo-PercentTable -Value $Value
+    if ($Value -isnot [System.Management.Automation.PSCustomObject]) { throw "it must be an object of percentage or EUR targets." }
+    $table = [ordered]@{}
+    $percentTotal = 0.0
+    $hasAmount = $false
+    foreach ($property in $Value.PSObject.Properties) {
+        $raw = $property.Value
+        $isPercent = $raw -isnot [string] -or $raw.Trim().EndsWith("%")
+        $text = if ($isPercent -and $raw -is [string]) { $raw.Trim().TrimEnd('%') } else { [string]$raw }
+        $number = 0.0
+        if ($raw -is [bool] -or -not [double]::TryParse($text, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or
+            [double]::IsNaN($number) -or [double]::IsInfinity($number) -or $number -lt 0) {
+            throw "the target of '$($property.Name)' must be a non-negative percentage or EUR amount."
+        }
+        if ($isPercent) { $table[$property.Name] = $number; $percentTotal += $number }
+        else { $table[$property.Name] = $number.ToString("R", [System.Globalization.CultureInfo]::InvariantCulture); $hasAmount = $true }
+    }
+    if ($table.Count -eq 0 -or $percentTotal -gt 100.01 -or (-not $hasAmount -and [math]::Abs($percentTotal - 100) -gt 0.01)) {
+        throw "percentage-only targets must add up to 100; mixed percentage targets cannot exceed 100."
+    }
     $categoryCount = @($table.Keys | Where-Object { $_ -in $script:assetCategories }).Count
     if ($categoryCount -ne 0 -and $categoryCount -ne $table.Count) {
         throw "use either categories ($($script:assetCategories -join ', ')) or tickers, not both."
@@ -1943,10 +2021,13 @@ function Get-AllocationPlan {
         $value = 0.0
         foreach ($member in $members) { $value += [double]$member.Value }
         $current = if ($total -gt 0) { $value / $total * 100 } else { 0.0 }
-        $target = if (-not $hasTargets) { $null } elseif (@($Targets.Keys) -contains $key) { [double]$Targets[$key] } else { 0.0 }
+        $targetSetting = if ($hasTargets -and @($Targets.Keys) -contains $key) { $Targets[$key] } else { 0.0 }
+        $fixedTarget = $targetSetting -is [string]
+        $targetAmount = if ($fixedTarget) { [double]::Parse($targetSetting, [System.Globalization.CultureInfo]::InvariantCulture) } else { [double]$targetSetting * $total / 100 }
+        $target = if (-not $hasTargets) { $null } elseif ($fixedTarget -and $total -gt 0) { $targetAmount / $total * 100 } elseif ($fixedTarget) { 0.0 } else { [double]$targetSetting }
         $drift = if ($hasTargets) { $current - $target } else { $null }
         $trade = 0.0
-        if ($hasTargets -and [math]::Abs($drift) -gt $Tolerance) { $trade = $target / 100 * $total - $value }
+        if ($hasTargets -and ([math]::Abs($drift) -gt $Tolerance -or ($total -eq 0 -and $targetAmount -gt 0))) { $trade = $targetAmount - $value }
         $units = $null
         if ($trade -ne 0 -and $members.Count -eq 1 -and [double]$members[0].Price -gt 0) {
             $units = $trade / [double]$members[0].Price
@@ -1954,34 +2035,56 @@ function Get-AllocationPlan {
             $units = if ($members[0].Ticker -match '-[A-Z]{3}$') { [math]::Round($units, 6) } else { [math]::Truncate($units) }
         }
         [pscustomobject]@{
-            Key = $key; Value = $value; CurrentPct = $current; TargetPct = $target; Drift = $drift
+            Key = $key; Value = $value; CurrentPct = $current; TargetPct = $target; TargetAmount = $targetAmount; FixedTarget = $fixedTarget; Drift = $drift
             Trade = $trade; Units = $units; BuyOnly = 0.0
         }
     }
     $rows = @($rows)
 
     $minimumContribution = $null
-    if ($hasTargets -and $total -gt 0) {
-        $minimumContribution = 0.0
-        foreach ($row in $rows) {
-            if ($row.Value -le 0) { continue }
-            if ($row.TargetPct -le 0) { $minimumContribution = $null; break }
-            $minimumContribution = [math]::Max($minimumContribution, $row.Value / ($row.TargetPct / 100) - $total)
+    $hasFixedTargets = $hasTargets -and @($Targets.Values | Where-Object { $_ -is [string] }).Count -gt 0
+    $unallocated = 0.0
+    if ($hasTargets) {
+        if (-not $hasFixedTargets -and $total -gt 0) {
+            $minimumContribution = 0.0
+            foreach ($row in $rows) {
+                if ($row.Value -le 0) { continue }
+                if ($row.TargetPct -le 0) { $minimumContribution = $null; break }
+                $minimumContribution = [math]::Max($minimumContribution, $row.Value / ($row.TargetPct / 100) - $total)
+            }
         }
         if ($Contribution -gt 0) {
-            $deficits = @($rows | ForEach-Object { [math]::Max(0, $_.TargetPct / 100 * ($total + $Contribution) - $_.Value) })
+            $deficits = @($rows | ForEach-Object {
+                $goal = if ($_.FixedTarget) { $_.TargetAmount } else { $_.TargetPct / 100 * ($total + $Contribution) }
+                [math]::Max(0, $goal - $_.Value)
+            })
             $deficitTotal = ($deficits | Measure-Object -Sum).Sum
+            $allocated = if ($hasFixedTargets) { [math]::Min($Contribution, $deficitTotal) } else { $Contribution }
             for ($i = 0; $i -lt $rows.Count; $i++) {
-                if ($deficitTotal -gt 0) { $rows[$i].BuyOnly = $Contribution * $deficits[$i] / $deficitTotal }
+                if ($deficitTotal -gt 0) { $rows[$i].BuyOnly = $allocated * $deficits[$i] / $deficitTotal }
             }
+            if ($deficitTotal -le 0) { $allocated = 0.0 }
+            $unallocated = $Contribution - $allocated
         }
     }
     return [pscustomobject]@{
-        Mode = $property; HasTargets = $hasTargets; Total = $total; Rows = $rows; MinimumContribution = $minimumContribution
+        Mode = $property; HasTargets = $hasTargets; HasFixedTargets = $hasFixedTargets; Total = $total; Rows = $rows
+        MinimumContribution = $minimumContribution; Unallocated = $unallocated
     }
 }
 
 # --- BENCHMARK ---------------------------------------------------------------
+
+function Get-CostNeutralCashHistory {
+    param($CashHistory)
+
+    $refunded = 0.0
+    $adjusted = foreach ($point in $CashHistory) {
+        if ($point.Type -eq "Cost") { $refunded -= [double]$point.Delta }
+        [pscustomobject]@{ DateUnix = $point.DateUnix; Balance = [double]$point.Balance + $refunded }
+    }
+    return , @($adjusted)
+}
 
 # Builds one index (starting at 100) from several price series, rebalanced to the weights every day.
 function Get-BenchmarkIndex {
@@ -2078,6 +2181,134 @@ function Get-BenchmarkPeriods {
     $script:dataIssues = $savedIssues
 }
 
+function Get-BenchmarkPerformanceSeries {
+    param($Index, $Cashflows, $QtyHistory, $PriceSeriesByTicker, $TickerSuffix, $CashHistory,
+        [double]$EndValue, [datetime]$EndDate, [string]$Period, [bool]$Available = $true)
+
+    if (-not $Available -or -not $CashHistory -or $Index.Levels.Count -eq 0) { return $null }
+    $startUnix = [long]$CashHistory[0].DateUnix
+    $periodStart = Get-PeriodStart -Period $Period -Today $EndDate.Date
+    if ($null -ne $periodStart) { $startUnix = [math]::Max($startUnix, ([datetimeoffset]$periodStart).ToUnixTimeSeconds()) }
+    $startDate = [datetimeoffset]::FromUnixTimeSeconds($startUnix).LocalDateTime.Date
+    if ($startDate -gt $EndDate.Date) { return $null }
+    $baseIndex = Find-LastTimestampIndex -Timestamps $Index.Timestamps -Target $startUnix
+    $baseValue = Get-HistoricalPortfolioValue $startUnix $QtyHistory $PriceSeriesByTicker $TickerSuffix $CashHistory
+    if ($baseIndex -lt 0 -or $null -eq $baseValue -or $baseValue -le 0) { return $null }
+    $baseBenchmark = [double]$Index.Levels[$baseIndex]
+    if ($baseBenchmark -le 0) { return $null }
+
+    $groupedFlows = ConvertTo-PortfolioSideFlows -InvestorFlows @($Cashflows | Where-Object { $_.Type -ne "Cost" })
+    $flows = @($groupedFlows | Where-Object { $_.Date -gt $startDate -and $_.Date -le $EndDate.Date })
+    $dates = @($startDate, $EndDate.Date) + @($flows | ForEach-Object { $_.Date }) +
+        @($Index.Timestamps | ForEach-Object { [datetimeoffset]::FromUnixTimeSeconds([long]$_).LocalDateTime.Date } |
+            Where-Object { $_ -gt $startDate -and $_ -lt $EndDate.Date })
+    $dates = @($dates | Sort-Object -Unique)
+    $points = [System.Collections.Generic.List[object]]::new()
+    $factor = 1.0
+    $flowIndex = 0
+    foreach ($date in $dates) {
+        while ($flowIndex -lt $flows.Count -and $flows[$flowIndex].Date -le $date) {
+            $flow = $flows[$flowIndex]
+            $flowUnix = ([datetimeoffset]$flow.Date).ToUnixTimeSeconds()
+            $flowValue = if ($flow.Date -eq $EndDate.Date) { $EndValue } else {
+                Get-HistoricalPortfolioValue $flowUnix $QtyHistory $PriceSeriesByTicker $TickerSuffix $CashHistory
+            }
+            if ($null -eq $flowValue -or $flowValue -le 0) { return $null }
+            $factor *= ($flowValue - $flow.Amount) / $baseValue
+            if ($factor -le 0 -or [double]::IsNaN($factor) -or [double]::IsInfinity($factor)) { return $null }
+            $baseValue = $flowValue
+            $flowIndex++
+        }
+        $unix = ([datetimeoffset]$date).ToUnixTimeSeconds()
+        $value = if ($date -eq $EndDate.Date -and $date -ne $startDate) { $EndValue } else {
+            Get-HistoricalPortfolioValue $unix $QtyHistory $PriceSeriesByTicker $TickerSuffix $CashHistory
+        }
+        $benchmarkIndex = if ($date -eq $EndDate.Date -and $date -ne $startDate) { $Index.Levels.Count - 1 } else {
+            Find-LastTimestampIndex -Timestamps $Index.Timestamps -Target $unix
+        }
+        if ($null -eq $value -or $value -le 0 -or $benchmarkIndex -lt 0) { return $null }
+        $points.Add([pscustomobject]@{
+            Timestamp = $unix
+            Portfolio = $factor * $value / $baseValue - 1
+            Benchmark = [double]$Index.Levels[$benchmarkIndex] / $baseBenchmark - 1
+        })
+    }
+    return , $points.ToArray()
+}
+
+function Get-BenchmarkComparisonColor {
+    param($Portfolio, $Benchmark)
+
+    $code = if ($null -ne $Portfolio -and $null -ne $Benchmark -and $Portfolio -gt $Benchmark) { 92 }
+    elseif ($null -ne $Portfolio -and $null -ne $Benchmark -and $Portfolio -lt $Benchmark) { 91 }
+    else { 97 }
+    return "$([char]27)[${code}m"
+}
+
+function Get-BenchmarkChart {
+    param([object[]]$Points, [int]$Width, [int]$Height = 4)
+
+    if (@($Points).Count -lt 2 -or $Width -lt 4 -or $Height -lt 1) { return @("  Chart unavailable: insufficient historical data.") }
+    $minimum = ($Points | ForEach-Object { $_.Portfolio; $_.Benchmark } | Measure-Object -Minimum).Minimum
+    $maximum = ($Points | ForEach-Object { $_.Portfolio; $_.Benchmark } | Measure-Object -Maximum).Maximum
+    $range = $maximum - $minimum
+    if ($range -eq 0) { $maximum += 0.5; $range = 1.0 }
+    $gridHeight = $Height * 4
+    $gridWidth = $Width * 2
+    $portfolioGrid = [byte[]]::new($Width * $Height)
+    $benchmarkGrid = [byte[]]::new($Width * $Height)
+    $grids = @($portfolioGrid, $benchmarkGrid)
+    $portfolioColors = [string[]]::new($Width)
+    $dots = @(@(1, 2, 4, 64), @(8, 16, 32, 128))
+    $previousRows = @(0, 0)
+    $left = 0
+    for ($x = 0; $x -lt $gridWidth; $x++) {
+        $time = [double]$Points[0].Timestamp + ([double]$Points[-1].Timestamp - [double]$Points[0].Timestamp) * $x / ($gridWidth - 1)
+        while ($left + 1 -lt $Points.Count -and $Points[$left + 1].Timestamp -le $time) { $left++ }
+        $portfolio = [double]$Points[$left].Portfolio
+        $benchmark = [double]$Points[$left].Benchmark
+        if ($left + 1 -lt $Points.Count -and $Points[$left + 1].Timestamp -gt $Points[$left].Timestamp) {
+            $fraction = ($time - [double]$Points[$left].Timestamp) / ([double]$Points[$left + 1].Timestamp - [double]$Points[$left].Timestamp)
+            $portfolio += $fraction * ([double]$Points[$left + 1].Portfolio - $portfolio)
+            $benchmark += $fraction * ([double]$Points[$left + 1].Benchmark - $benchmark)
+        }
+        $column = [int][math]::Floor($x / 2.0)
+        $portfolioColors[$column] = Get-BenchmarkComparisonColor $portfolio $benchmark
+        $rows = @(
+            [int][math]::Round(($maximum - $portfolio) / $range * ($gridHeight - 1))
+            [int][math]::Round(($maximum - $benchmark) / $range * ($gridHeight - 1))
+        )
+        for ($series = 0; $series -lt 2; $series++) {
+            if ($x -eq 0) { $previousRows[$series] = $rows[$series] }
+            $distance = [math]::Abs($rows[$series] - $previousRows[$series])
+            $direction = [math]::Sign($rows[$series] - $previousRows[$series])
+            for ($offset = 0; $offset -le $distance; $offset++) {
+                $plotX = if ($x -gt 0 -and $offset * 2 -lt $distance) { $x - 1 } else { $x }
+                $plotY = $previousRows[$series] + $offset * $direction
+                $cell = [int][math]::Floor($plotY / 4.0) * $Width + [int][math]::Floor($plotX / 2.0)
+                $grids[$series][$cell] = $grids[$series][$cell] -bor $dots[$plotX % 2][$plotY % 4]
+            }
+            $previousRows[$series] = $rows[$series]
+        }
+    }
+    $white = "$([char]27)[97m"
+    $reset = "$([char]27)[0m"
+    $lines = for ($row = 0; $row -lt $Height; $row++) {
+        $line = [System.Text.StringBuilder]::new()
+        [void]$line.Append("  ")
+        for ($column = 0; $column -lt $Width; $column++) {
+            $cell = $row * $Width + $column
+            $mask = $portfolioGrid[$cell] -bor $benchmarkGrid[$cell]
+            if ($mask -eq 0) { [void]$line.Append(" "); continue }
+            # A console cell has one foreground colour; overlapping curves use benchmark white.
+            $color = if ($benchmarkGrid[$cell] -ne 0) { $white } else { $portfolioColors[$column] }
+            [void]$line.Append($color).Append([char](0x2800 + $mask)).Append($reset)
+        }
+        $line.ToString()
+    }
+    return , @($lines)
+}
+
 # What the same deposits and withdrawals would be worth today if invested in the benchmark.
 function Get-BenchmarkSameFlows {
     param($Index, $Cashflows, [datetime]$EndDate)
@@ -2086,7 +2317,7 @@ function Get-BenchmarkSameFlows {
     if ($external.Count -eq 0 -or $Index.Levels.Count -eq 0) { return $null }
     $units = 0.0
     foreach ($flow in $external) {
-        $flowUnix = ([DateTimeOffset]($flow.Date.Date.AddHours(23))).ToUnixTimeSeconds()
+        $flowUnix = ([DateTimeOffset]($flow.Date.Date)).ToUnixTimeSeconds()
         $i = Find-LastTimestampIndex -Timestamps $Index.Timestamps -Target $flowUnix
         if ($i -lt 0) { return $null }
         $units += - [double]$flow.Amount / $Index.Levels[$i]
@@ -2141,7 +2372,7 @@ function Export-PfPeekSnapshot {
         # ";" and decimal comma, like the Directa export, so that an Italian Excel opens it directly.
         $italian = [System.Globalization.CultureInfo]::GetCultureInfo("it-IT")
         $number = { param($v) if ($null -eq $v) { "" } else { ([double]$v).ToString("0.########", $italian) } }
-        $columns = "Ticker", "Name", "Category", "Quantity", "AvgCost", "Price", "Currency", "Value", "WeightPct", "Cost", "PL", "PLPct", "DayChange", "DayChangePct", "Stale"
+        $columns = "Ticker", "Name", "Category", "Quantity", "AvgCost", "Price", "Currency", "QuoteCurrency", "Value", "WeightPct", "Cost", "PL", "PLPct", "DayChange", "DayChangePct", "Stale"
         $totals = $Snapshot.Totals
         $rows = @($Snapshot.Positions) + @([pscustomobject]@{
                 Ticker = "TOTAL"; Value = $totals.Value; WeightPct = 100; Cost = $totals.Cost; PL = $totals.PL; PLPct = $totals.PLPct
@@ -2176,6 +2407,7 @@ function Reset-ViewState {
     $script:sortIndex = 0
     $script:hideAmounts = $true
     $script:contribution = 0.0
+    $script:editingContribution = $false
     $script:statusMessage = ""
     $script:lastSnapshot = $null
 }
@@ -2203,13 +2435,18 @@ function Invoke-ViewCommand {
 
     $script:statusMessage = ""
     switch ($Command) {
+        "Quit" { return "Exit" }
         "Exit" {
             # Esc goes back from a secondary view first.
             if ($script:viewMode -ne "Report") { $script:viewMode = "Report"; return "Redraw" }
             return "Exit"
         }
-        "Refresh" { return "Refresh" }
-        "Period" { $script:periodIndex = ($script:periodIndex + 1) % $script:periodNames.Count; $script:viewMode = "Report"; return "Redraw" }
+        "Refresh" { $script:manualRefreshRequested = $true; return "Refresh" }
+        "Period" {
+            $script:periodIndex = ($script:periodIndex + 1) % $script:periodNames.Count
+            if ($script:viewMode -ne "Benchmark") { $script:viewMode = "Report" }
+            return "Redraw"
+        }
         "Sort" { $script:sortIndex = ($script:sortIndex + 1) % $script:sortNames.Count; $script:viewMode = "Report"; return "Redraw" }
         "Mask" { $script:hideAmounts = -not $script:hideAmounts; return "Redraw" }
         { $_ -in "Allocation", "Benchmark" } {
@@ -2218,7 +2455,7 @@ function Invoke-ViewCommand {
         }
         "Contribution" {
             if ($script:viewMode -ne "Allocation") { return $null }
-            $answer = Read-Host "New money to invest in EUR (empty to clear)"
+            $answer = Read-Host "`nNew money to invest in EUR (empty to clear)"
             $amount = 0.0
             if ([string]::IsNullOrWhiteSpace($answer)) { $script:contribution = 0.0 }
             elseif ([double]::TryParse(($answer -replace ',', '.'), [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$amount)) { $script:contribution = $amount }
@@ -2249,16 +2486,18 @@ $script:keyHelp = @(
     "B  benchmark comparison"
     "E  export a CSV and JSON snapshot to the 'exported' folder (amounts are never hidden in files)"
     "H  this help"
+    "Q  quit from any view"
     "Esc  back to the report, or quit"
 )
 
-# Shortcut keys are white, Esc is red, and selected choices are cyan.
+# Shortcut keys are white, Esc is red, and selected choices use inverted grey.
 function Get-KeyLegend {
     param([int]$Width = 120, [string]$View = "Report")
 
     $gray = "$([char]27)[90m"
     $lightGray = "$([char]27)[37m"
-    $cyan = "$([char]27)[96m"
+    $inverse = "$gray$([char]27)[7m"
+    $normal = "$([char]27)[27m$gray"
     $white = "$([char]27)[97m"
     $red = "$([char]27)[91m"
     $word = {
@@ -2269,31 +2508,40 @@ function Get-KeyLegend {
         param([string]$Label, [string[]]$Names, [int]$Selected)
         $values = for ($i = 0; $i -lt $Names.Count; $i++) {
             $name = $Names[$i].Replace(" ", "")
-            if ($i -eq $Selected) { "$cyan$name$gray" } else { "$lightGray$name$gray" }
+            if ($i -eq $Selected) { "$inverse$name$normal" } else { "$lightGray$name$gray" }
         }
         "$(& $word $Label $false): $($values -join ' ')"
     }
 
-    $mask = & $word "Mask" $script:hideAmounts
+    $activeKey = "$([char]27)[97;100m"
+    $defaultBackground = "$([char]27)[49m"
+    $mask = if ($script:hideAmounts) { "${activeKey}M${defaultBackground}${inverse}ask${normal}" } else { & $word "Mask" $false }
+    $contribution = if ($script:editingContribution) { "${activeKey}C${defaultBackground}${inverse}ontribution${normal}" } else { & $word "Contribution" $false }
+    $quit = & $word "Quit" $false
     $common = @((& $word "Export" $false), (& $word "Help" $false))
     $items = if ($View -eq "Report") {
         @(
             (& $choices "Period" $script:periodNames $script:periodIndex)
             (& $choices "Sort" $script:sortNames $script:sortIndex)
-            (& $word "Refresh" $false)
             $mask
+            (& $word "Refresh" $false)
             (& $word "Allocation" $false)
             (& $word "Benchmark" $false)
-        ) + $common + "${red}Esc$gray quit"
+        ) + $common + $quit
+    }
+    elseif ($View -eq "BenchmarkCompact") {
+        @("${red}Esc$gray back", (& $choices "Period" $script:periodNames $script:periodIndex), $quit)
     }
     else {
         @(
+            "${red}Esc$gray back"
+            if ($View -eq "Benchmark") { & $choices "Period" $script:periodNames $script:periodIndex }
             (& $word "Allocation" ($View -eq "Allocation"))
             (& $word "Benchmark" ($View -eq "Benchmark"))
-            if ($View -eq "Allocation") { & $word "Contribution" $false }
-            (& $word "Refresh" $false)
+            if ($View -eq "Allocation") { $contribution }
             $mask
-        ) + $common + "${red}Esc$gray back"
+            (& $word "Refresh" $false)
+        ) + $common + $quit
     }
 
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -2324,58 +2572,100 @@ function Add-TrendColor {
     return "$([char]27)[${code}m$Text$([char]27)[0m"
 }
 
+function Get-CategoryStyle {
+    param([string]$Category)
+    $esc = [char]27
+    switch ($Category) {
+        "COMM" { return @{ Label = " COMM "; Color = "$esc[43;30m"; Foreground = "$esc[33m" } }
+        "MMKT" { return @{ Label = " MMKT "; Color = "$esc[100;97m"; Foreground = "$esc[37m" } }
+        "BOND" { return @{ Label = " BOND "; Color = "$esc[44;97m"; Foreground = "$esc[94m" } }
+        "CRYP" { return @{ Label = " CRYP "; Color = "$esc[46;97m"; Foreground = "$esc[96m" } }
+        "EQTY" { return @{ Label = " EQTY "; Color = "$esc[41;97m"; Foreground = "$esc[91m" } }
+    }
+}
+
+function Get-AssetCategory {
+    param([string]$Ticker, [string]$Name, [string]$QuoteType)
+
+    if ($script:categoryOverrides.ContainsKey($Ticker)) { return Get-CategoryStyle $script:categoryOverrides[$Ticker] }
+    $t = $Ticker.ToUpperInvariant()
+    $n = $Name.ToUpperInvariant()
+    if ($QuoteType -eq "CRYPTOCURRENCY") { return Get-CategoryStyle "CRYP" }
+    if ($t -match "GLD" -or $n -match "GOLD|COMMODITY|PHYSICAL") { return Get-CategoryStyle "COMM" }
+    if ($t -match "XEON|LEON" -or $n -match "OVERNIGHT|LIQUIDITY|MONEY MARKET") { return Get-CategoryStyle "MMKT" }
+    if ($t -match "EM35" -or $n -match "BOND|TREASURY|GOVT|CORP|OBBL") { return Get-CategoryStyle "BOND" }
+    if ($t -match 'BITCOIN|BTC|(^|[-.])ETH([-.:]|$)' -or $n -match "BITCOIN|BTC|ETHEREUM|CRYPTO") { return Get-CategoryStyle "CRYP" }
+    return Get-CategoryStyle "EQTY"
+}
+
+function Format-AllocationKey {
+    param([string]$Key, [string]$Mode, [int]$Width = 10)
+
+    $style = if ($Mode -eq "Category") { Get-CategoryStyle $Key }
+    if ($style) {
+        return "$($style.Color)$($style.Label)$([char]27)[0m" + (" " * [math]::Max(0, $Width - $style.Label.Length))
+    }
+    return $Key.PadRight($Width)
+}
+
 # Text of the allocation and benchmark views.
 function Get-AllocationView {
-    param($Plan, [double]$Tolerance, [double]$Contribution)
+    param($Plan, [double]$Tolerance, [double]$Contribution, [int]$Width = [int]::MaxValue)
 
     $signed = { param($v) $s = if ($v -gt 0) { "+" } else { "" }; "$s$(Format-NumberLocalized $v 1)" }
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("")
-    $lines.Add(("  {0,-10} {1,14} {2,8} {3,8} {4,7}  {5}" -f $Plan.Mode, "Value EUR", "Now %", "Target %", "Drift", "Action"))
+    $white = "$([char]27)[97m"
+    $reset = "$([char]27)[0m"
+    $lines.Add(("  {0,-10} {1,14} {2,8} {3,14} {4,7}  {5}" -f $Plan.Mode, "Value EUR", "Now", "Target", "Drift", "Action"))
     foreach ($row in ($Plan.Rows | Sort-Object CurrentPct -Descending)) {
-        $target = ""; $drift = ""; $action = ""
+        $target = ""; $drift = ""; $action = ""; $unitText = ""
         # Pad before colouring: the colour codes would otherwise count in the column width.
         $driftCell = "{0,7}" -f ""
         if ($Plan.HasTargets) {
-            $target = Format-NumberLocalized $row.TargetPct 1
-            $drift = & $signed $row.Drift
+            $target = if ($row.FixedTarget) { "EUR $(Format-Amount $row.TargetAmount)" } else { "$(Format-NumberLocalized $row.TargetPct 1)%" }
+            $drift = "$(& $signed $row.Drift)%"
             # Same colour as the action; no colour within the tolerance.
             $driftCell = Add-TrendColor ("{0,7}" -f $drift) $row.Trade
-            $action = "ok"
+            $action = "$([char]27)[92m$([char]0x2713)${reset} ok"
             if ($row.Trade -ne 0) {
                 $verb = if ($row.Trade -gt 0) { "buy " } else { "sell" }
                 $action = "$verb EUR $(Format-Amount ([math]::Abs($row.Trade)))"
-                if ($null -ne $row.Units -and $row.Units -ne 0 -and -not $script:hideAmounts) { $action += " (about $([math]::Abs($row.Units)) units)" }
-                $action = Add-TrendColor $action $row.Trade
+                if ($null -ne $row.Units -and $row.Units -ne 0 -and -not $script:hideAmounts) { $unitText = " (about $([math]::Abs($row.Units)) units)" }
             }
         }
-        $lines.Add(("  {0,-10} {1,14} {2,8} {3,8} {4}  {5}" -f $row.Key, (Format-Amount $row.Value), (Format-NumberLocalized $row.CurrentPct 1), $target, $driftCell, $action))
+        $key = Format-AllocationKey -Key $row.Key -Mode $Plan.Mode
+        $prefix = "  {0} {1,14} {2,8} {3,14} {4}  " -f $key, (Format-Amount $row.Value), "$(Format-NumberLocalized $row.CurrentPct 1)%", $target, $driftCell
+        if ((Get-VisibleLength ($prefix + $action + $unitText)) -lt $Width) { $action += $unitText }
+        $lines.Add($prefix + (Add-TrendColor $action $row.Trade))
     }
-    $lines.Add(("  {0,-10} {1,14}" -f "TOTAL", (Format-Amount $Plan.Total)))
+    $lines.Add(("  ${white}TOTAL${reset}      {0,14}" -f (Format-Amount $Plan.Total)))
     $lines.Add("")
     if (-not $Plan.HasTargets) {
-        $lines.Add("  No targets set. Add them to pfpeek.config.json next to the script (total 100), then press R or restart:")
-        $lines.Add('    { "targets": { "EQTY": 80, "MMKT": 15, "COMM": 5 } }        by category')
-        $lines.Add('    { "targets": { "XD9U.MI": 60, "EXUS.MI": 40 } }              or by ticker')
+        $lines.Add("  No targets set. Add them to pfpeek.config.json, then restart:")
+        $lines.Add('    { "targets": { "EQTY": "80%", "MMKT": "20%" } }       by category')
+        $lines.Add('    { "targets": { "XD9U.MI": "1234", "EXUS.MI": "40%" } }  by ticker')
     }
     else {
-        $lines.Add("  Differences within $(Format-NumberLocalized $Tolerance 1) points are 'ok'. Commissions and taxes on sales are not included.")
-        if ($null -eq $Plan.MinimumContribution) { $lines.Add("  Something held has a target of 0: the targets cannot be reached without selling.") }
+        $lines.Add("  Tolerance: ${white}$(Format-NumberLocalized $Tolerance 1)${reset} points. Actions exclude commissions and taxes.")
+        if ($Plan.HasFixedTargets) { $lines.Add("  EUR targets are fixed; percentage targets use the total holdings value.") }
+        elseif ($null -eq $Plan.MinimumContribution) { $lines.Add("  Something held has a target of 0: the targets cannot be reached without selling.") }
         else { $lines.Add("  New money needed to reach the targets without selling: EUR $(Format-Amount $Plan.MinimumContribution)") }
         if ($Contribution -gt 0) {
             $lines.Add("")
-            $lines.Add("  Buy-only plan for EUR $(Format-Amount $Contribution):")
+            $lines.Add("  Buy-only plan for EUR ${white}$(Format-Amount $Contribution)${reset}:")
             foreach ($row in ($Plan.Rows | Where-Object { $_.BuyOnly -ge 0.01 } | Sort-Object BuyOnly -Descending)) {
-                $lines.Add(("    {0,-10} {1}" -f $row.Key, (Add-TrendColor ("buy EUR {0,12}" -f (Format-Amount $row.BuyOnly)) 1)))
+                $lines.Add(("    {0} {1}" -f (Format-AllocationKey -Key $row.Key -Mode $Plan.Mode), (Add-TrendColor ("buy EUR {0,12}" -f (Format-Amount $row.BuyOnly)) 1)))
             }
+            if ($Plan.Unallocated -ge 0.01) { $lines.Add("    Unallocated: EUR $(Format-Amount $Plan.Unallocated)") }
         }
-        else { $lines.Add("  Press C to see how to split new money without selling.") }
+        else { $lines.Add("  Press ${white}C${reset} to see how to split new money without selling.") }
     }
     return , $lines.ToArray()
 }
 
 function Get-BenchmarkView {
-    param([System.Collections.IDictionary]$Weights, [object[]]$Periods, $SameFlows, [double]$PortfolioValue, $PortfolioMwrr)
+    param([System.Collections.IDictionary]$Weights, [object[]]$Periods, $SameFlows, [double]$PortfolioValue, $PortfolioMwrr, [string[]]$ChartLines)
 
     $percent = {
         param($v)
@@ -2396,8 +2686,10 @@ function Get-BenchmarkView {
         $lines.Add('  No benchmark set. Example for pfpeek.config.json: { "benchmark": "VWCE.MI" }')
         return , $lines.ToArray()
     }
-    $lines.Add("  Benchmark: " + (@($Weights.Keys | ForEach-Object { "$(Format-NumberLocalized $Weights[$_] 0)% $_" }) -join " + "))
+    $lines.Add("  Benchmark: $([char]27)[97m" + (@($Weights.Keys | ForEach-Object { "$(Format-NumberLocalized $Weights[$_] 0)% $_" }) -join " + ") + "$([char]27)[0m")
     $lines.Add("")
+    foreach ($line in $ChartLines) { $lines.Add($line) }
+    if ($null -ne $ChartLines -and $ChartLines.Count -gt 0) { $lines.Add("") }
     if (@($Periods).Count -eq 0) {
         $lines.Add("  Not available: benchmark prices or transactions are missing (press H).")
         return , $lines.ToArray()
@@ -2417,11 +2709,14 @@ function Get-BenchmarkView {
     if ($null -ne $SameFlows) {
         $lines.Add("")
         $lines.Add("  Same deposits and withdrawals invested in the benchmark:")
-        $lines.Add("    Benchmark value today: EUR $(Format-Amount $SameFlows.Value)   MWRR $(& $returnCell $SameFlows.MWRR) annual")
-        $lines.Add("    Your value today:      EUR $(Format-Amount $PortfolioValue)   MWRR $(& $returnCell $PortfolioMwrr) annual")
+        $reset = "$([char]27)[0m"
+        $benchmarkLabel = "$([char]27)[97mBenchmark value today:${reset}"
+        $portfolioLabel = "$(Get-BenchmarkComparisonColor $PortfolioValue $SameFlows.Value)Your value today:${reset}"
+        $lines.Add("    $benchmarkLabel EUR $(Format-Amount $SameFlows.Value)   MWRR $(& $returnCell $SameFlows.MWRR) annual")
+        $lines.Add("    $portfolioLabel      EUR $(Format-Amount $PortfolioValue)   MWRR $(& $returnCell $PortfolioMwrr) annual")
         $gap = [math]::Round($PortfolioValue - $SameFlows.Value, 2)
         $lines.Add("    Difference:            $(Add-TrendColor "EUR $(Format-Amount $gap)" $gap)")
-        $lines.Add("  Your value includes cash and every cost paid; the benchmark has no commissions or taxes.")
+        $lines.Add("  Costs excluded from both; refunded costs remain in cash.")
     }
     return , $lines.ToArray()
 }
@@ -2465,6 +2760,7 @@ if ($ConfigPath -or (Test-Path -LiteralPath $configFile)) {
     if ($s.ContainsKey("tolerancePoints")) { $tolerancePoints = $s.tolerancePoints }
     if ($s.ContainsKey("contribution")) { $script:contribution = $s.contribution }
     if ($s.ContainsKey("benchmark")) { $benchmarkWeights = $s.benchmark }
+    if ($s.ContainsKey("categoryOverrides")) { $script:categoryOverrides = $s.categoryOverrides }
 }
 $script:yahooCacheMinutes = $refreshCountdown
 $yahooCachePath = Join-Path $scriptDirectory "pfpeek-yahoo-cache.xml"
@@ -2632,6 +2928,10 @@ Set-AppTitle "pfpeek $([char]::ConvertFromUtf32(0x26AA)) loading..."
 # finally restores the window title, also on Ctrl+C.
 try {
 while ($true) {
+    if ($script:manualRefreshRequested) {
+        Reset-YahooCacheForManualRefresh -Path $yahooCachePath
+        $script:manualRefreshRequested = $false
+    }
     # Nothing to rewrite before the first report: the console still shows the user's own text.
     if (-not $batchMode -and $script:renderedTitle) { Set-RefreshCountdownDisplay -Clear }
 
@@ -2667,6 +2967,14 @@ while ($true) {
     }
 
     # --- STEP 2: BUILD PORTFOLIO (FROM CSV OR MANUAL) ---
+    $positions = @{}
+    $closedTickers = @()
+    $cashHistory = @()
+    $cashflows = @()
+    $qtyHistory = @{}
+    $manualOnlyTickers = @()
+    $currentCashValue = 0.0
+    $returnsHaveCompleteTransactions = $false
     if ($useCsvPortfolio) {
         Step-Progress "Locating Directa CSV export file"
 
@@ -3007,6 +3315,9 @@ while ($true) {
             -Example '$startDateConfig = "03/08/2024"'
     }
     $customStartUnix = (New-Object DateTimeOffset ($dateParsed)).ToUnixTimeSeconds()
+    $historyStartUnix = if ($useCsvPortfolio -and $cashHistory.Count -gt 0) {
+        [long][math]::Min($customStartUnix, [long]$cashHistory[0].DateUnix)
+    } else { $customStartUnix }
     $nowUnix = (New-Object DateTimeOffset ([DateTime]::UtcNow)).ToUnixTimeSeconds()
 
     $tickers = (@($assets | ForEach-Object { [uri]::EscapeDataString($_.Ticker) })) -join ","
@@ -3536,7 +3847,7 @@ while ($true) {
             $runspacePool.Open()
 
             $commonWorkerParameters = @{
-                customStartUnix = $customStartUnix
+                customStartUnix = $historyStartUnix
                 nowUnix         = $nowUnix
                 today           = $today
                 dateParsed      = $dateParsed
@@ -3609,7 +3920,7 @@ while ($true) {
         foreach ($currency in $currencyByTicker.Values) {
             if (-not $exchangeRates.ContainsKey($currency)) {
                 try {
-                    $exchangeRates[$currency] = Get-YahooEuroExchangeRate -Currency $currency -StartUnix ($customStartUnix - 7 * 86400) -NowUnix $nowUnix -WebSession $webSession
+                    $exchangeRates[$currency] = Get-YahooEuroExchangeRate -Currency $currency -StartUnix ($historyStartUnix - 7 * 86400) -NowUnix $nowUnix -WebSession $webSession
                 }
                 catch {
                     $conversionFailures[$currency] = $_.Exception.Message
@@ -3910,6 +4221,7 @@ while ($true) {
             $portfolio.Add([PSCustomObject]@{
                     Ticker         = $asset.Ticker
                     Name           = $displayName
+                    QuoteType      = [string]$quote.quoteType
                     CurrentPrice   = $currentPrice
                     AvgCost        = $asset.AvgCost
                     Qty            = $asset.Qty
@@ -4111,28 +4423,6 @@ while ($true) {
 
 
 
-        # F. Individual Assets
-
-        function Get-AssetCategory ($ticker, $name) {
-            $t = $ticker.ToUpper()
-            $n = $name.ToUpper()
-
-            if ($t -match "GLD" -or $n -match "GOLD" -or $n -match "COMMODITY" -or $n -match "PHYSICAL") {
-                return @{ Label = " COMM "; Color = "$ESC[43;30m"; Foreground = "$ESC[33m" }
-            }
-            if ($t -match "XEON" -or $t -match "LEON" -or $n -match "OVERNIGHT" -or $n -match "LIQUIDITY" -or $n -match "MONEY MARKET") {
-                return @{ Label = " MMKT "; Color = "$ESC[100;97m"; Foreground = "$ESC[37m" }
-            }
-            if ($t -match "EM35" -or $n -match "BOND" -or $n -match "TREASURY" -or $n -match "GOVT" -or $n -match "CORP" -or $n -match "OBBL") {
-                return @{ Label = " BOND "; Color = "$ESC[44;97m"; Foreground = "$ESC[94m" }
-            }
-            if ($t -match "BITCOIN" -or $t -match "BTC" -or $n -match "BITCOIN" -or $n -match "BTC" -or $n -match "CRYPTO") {
-                return @{ Label = " CRYP "; Color = "$ESC[46;97m"; Foreground = "$ESC[96m" }
-            }
-    
-            return @{ Label = " EQTY "; Color = "$ESC[41;97m"; Foreground = "$ESC[91m" }
-        }
-
         # --- LOG APPEND: TSV log with header row creation if missing ---
         if (-not $script:isResizeRedraw) {
             try {
@@ -4183,7 +4473,7 @@ while ($true) {
         $holdings = @(foreach ($item in $portfolio) {
                 [pscustomobject]@{
                     Ticker   = $item.Ticker
-                    Category = (Get-AssetCategory $item.Ticker $item.Name).Label.Trim()
+                    Category = (Get-AssetCategory $item.Ticker $item.Name $item.QuoteType).Label.Trim()
                     Value    = $item.Value
                     Price    = $item.CurrentPrice
                 }
@@ -4193,12 +4483,17 @@ while ($true) {
         $periodRows = @()
         $sameFlows = $null
         $returnEndValue = $returnValue + $currentCashValue
+        $benchmarkCashHistory = Get-CostNeutralCashHistory -CashHistory $cashHistory
+        $refundedCosts = if ($benchmarkCashHistory.Count -gt 0) { $benchmarkCashHistory[-1].Balance - $cashHistory[-1].Balance } else { 0.0 }
+        $benchmarkPortfolioValue = $returnEndValue + $refundedCosts
+        $benchmarkPortfolioMwrr = $null
         if ($null -ne $benchmarkIndex) {
             $periodRows = @(Get-BenchmarkPeriods -Index $benchmarkIndex -Cashflows $cashflows -QtyHistory $qtyHistory `
-                    -PriceSeriesByTicker $priceSeriesByTicker -TickerSuffix $tickerSuffix -CashHistory $cashHistory `
-                    -EndValue $returnEndValue -EndDate ([DateTime]::Today) -Available ($returnsAvailable -and -not $skipTwrrDueToMissingData))
+                    -PriceSeriesByTicker $priceSeriesByTicker -TickerSuffix $tickerSuffix -CashHistory $benchmarkCashHistory `
+                    -EndValue $benchmarkPortfolioValue -EndDate ([DateTime]::Today) -Available ($returnsAvailable -and -not $skipTwrrDueToMissingData))
             if ($returnsAvailable) {
                 $sameFlows = Get-BenchmarkSameFlows -Index $benchmarkIndex -Cashflows $cashflows -EndDate ([DateTime]::Today)
+                $benchmarkPortfolioMwrr = Get-XirrRobust -Cashflows (@($cashflows | Where-Object { $_.Type -ne "Cost" }) + @([pscustomobject]@{ Date = [DateTime]::Today; Amount = $benchmarkPortfolioValue }))
             }
         }
 
@@ -4216,7 +4511,7 @@ while ($true) {
                     [pscustomobject]@{
                         Ticker = $item.Ticker; Name = $item.Name; Category = $holdings[$i].Category
                         Quantity = [double]$item.Qty; AvgCost = [double]$item.AvgCost; Price = $item.CurrentPrice
-                        Currency = [string]$currencyByTicker[$item.Ticker]
+                        Currency = "EUR"; QuoteCurrency = [string]$currencyByTicker[$item.Ticker]
                         Value = $item.Value; WeightPct = if ($totalValue -ne 0) { $item.Value / $totalValue * 100 } else { 0 }
                         Cost = [double]$item.AvgCost * [double]$item.Qty; PL = $item.Gain; PLPct = $item.GainPct
                         DayChange = $item.DayChangeTotal; DayChangePct = $item.DayChangePct
@@ -4232,14 +4527,85 @@ while ($true) {
             Issues     = @(Get-DataIssues | Select-Object Severity, Title, Cause)
         }
 
-        if ($script:viewMode -eq "Allocation" -or $script:viewMode -eq "Benchmark") {
-            $viewName = if ($script:viewMode -eq "Allocation") { "Portfolio allocation" } else { "Benchmark comparison" }
-            $viewLines = if ($script:viewMode -eq "Allocation") {
-                Get-AllocationView -Plan $plan -Tolerance $tolerancePoints -Contribution $script:contribution
+        if ($script:viewMode -eq "Benchmark") {
+            $chartPeriod = $script:periodNames[$script:periodIndex]
+            $chartPoints = Get-BenchmarkPerformanceSeries -Index $benchmarkIndex -Cashflows $cashflows -QtyHistory $qtyHistory `
+                -PriceSeriesByTicker $priceSeriesByTicker -TickerSuffix $tickerSuffix -CashHistory $benchmarkCashHistory `
+                -EndValue $benchmarkPortfolioValue -EndDate ([datetime]::Today) -Period $chartPeriod `
+                -Available ($returnsAvailable -and -not $skipTwrrDueToMissingData)
+            $hasChart = $null -ne $chartPoints -and $chartPoints.Count -ge 2
+            $chartColor = if ($hasChart) { Get-BenchmarkComparisonColor $chartPoints[-1].Portfolio $chartPoints[-1].Benchmark } else { $White }
+            $script:renderedTitle = "Benchmark comparison $((Get-Date).ToString('dd/MM/yyyy HH:mm'))"
+            $severity = Get-HighestIssueSeverity
+            $header = Get-ReportHeader -Title $script:renderedTitle -Width $consoleWidth -Severity $severity
+            $viewLegend = Get-KeyLegend -Width $consoleWidth -View "Benchmark"
+            $fullLines = Get-BenchmarkView -Weights $benchmarkWeights -Periods $periodRows -SameFlows $sameFlows `
+                -PortfolioValue $benchmarkPortfolioValue -PortfolioMwrr $benchmarkPortfolioMwrr
+            $statusRows = if ($script:statusMessage) { 1 } else { 0 }
+            $chartFixedRows = if ($hasChart) { 3 } else { 2 }
+            $contentBudget = [math]::Max(0, $consoleHeight - 3 - $viewLegend.Count - $statusRows)
+            $compact = @($fullLines | Where-Object { (Get-VisibleLength $_) -ge $consoleWidth }).Count -gt 0 -or
+                ($fullLines.Count + $chartFixedRows + 1) -gt $contentBudget
+            $compactRows = @()
+            if ($compact) {
+                $viewLegend = Get-KeyLegend -Width $consoleWidth -View "BenchmarkCompact"
+                $contentBudget = [math]::Max(0, $consoleHeight - 3 - $viewLegend.Count - $statusRows)
+                $compactRows = @(if ($periodRows.Count -eq 0) { "Benchmark data unavailable." }
+                    foreach ($row in $periodRows) {
+                        $portfolioPct = if ($null -eq $row.Portfolio) { "N/A" } else { "$(Format-NumberLocalized ($row.Portfolio * 100) 2)%" }
+                        $benchmarkPct = if ($null -eq $row.Benchmark) { "N/A" } else { "$(Format-NumberLocalized ($row.Benchmark * 100) 2)%" }
+                        "$($row.Period): $portfolioPct / $benchmarkPct"
+                    }
+                    if ($null -ne $sameFlows) {
+                        "  ${White}Benchmark value today:${Reset} EUR $(Format-Amount $sameFlows.Value)"
+                        "  $(Get-BenchmarkComparisonColor $benchmarkPortfolioValue $sameFlows.Value)Your value today:${Reset} EUR $(Format-Amount $benchmarkPortfolioValue)"
+                    })
+                $maxRows = [math]::Max(0, $contentBudget - $chartFixedRows - 1)
+                if ($compactRows.Count -gt $maxRows) {
+                    $compactRows = if ($maxRows -gt 1) { @($compactRows | Select-Object -First ($maxRows - 1)) + @("... enlarge for more") }
+                    elseif ($maxRows -eq 1) { @("... enlarge for more") } else { @() }
+                }
             }
-            else {
-                Get-BenchmarkView -Weights $benchmarkWeights -Periods $periodRows -SameFlows $sameFlows -PortfolioValue $returnEndValue -PortfolioMwrr $mwrr
+            $fixedContentRows = if ($compact) { $compactRows.Count } else { $fullLines.Count }
+            $chartHeight = [math]::Max(1, $contentBudget - $fixedContentRows - $chartFixedRows)
+            $chartRows = Get-BenchmarkChart -Points $chartPoints -Width ($consoleWidth - 3) -Height $chartHeight
+            $chartLines = @("  ${chartColor}Portfolio${Reset} / ${White}Benchmark${Reset} ($chartPeriod)") + $chartRows
+            if ($hasChart) {
+                $chartFrom = [datetimeoffset]::FromUnixTimeSeconds($chartPoints[0].Timestamp).LocalDateTime.ToString("dd/MM/yyyy")
+                $chartTo = [datetimeoffset]::FromUnixTimeSeconds($chartPoints[-1].Timestamp).LocalDateTime.ToString("dd/MM/yyyy")
+                $chartLines += "  $chartFrom - $chartTo"
             }
+            $viewLines = if ($compact) { $chartLines + @("") + $compactRows } else {
+                Get-BenchmarkView -Weights $benchmarkWeights -Periods $periodRows -SameFlows $sameFlows `
+                    -PortfolioValue $benchmarkPortfolioValue -PortfolioMwrr $benchmarkPortfolioMwrr -ChartLines $chartLines
+            }
+            $screenLines = [System.Collections.Generic.List[string]]::new()
+            $screenLines.Add($header)
+            foreach ($line in @($viewLines | Select-Object -First $contentBudget)) {
+                if ((Get-VisibleLength $line) -ge $consoleWidth) {
+                    $plain = $line -replace "\x1b\[[0-9;]*m", ""
+                    $screenLines.Add($plain.Substring(0, $consoleWidth - 4) + "...")
+                } else { $screenLines.Add($line) }
+            }
+            if ($script:statusMessage) {
+                $status = $script:statusMessage
+                if ($status.Length -ge $consoleWidth) { $status = $status.Substring(0, $consoleWidth - 4) + "..." }
+                $screenLines.Add("${Gray}${status}${Reset}")
+            }
+            while ($screenLines.Count -lt $consoleHeight - $viewLegend.Count - 2) { $screenLines.Add("") }
+            $screenLines.Add("")
+            $screenLines.Add("=" * $consoleWidth)
+            foreach ($line in $viewLegend) { $screenLines.Add($line) }
+            if (-not $script:batchMode) { Clear-Host }
+            Write-Host ("$ESC[2J$ESC[H" + ($screenLines -join "`n")) -NoNewline
+            Set-AppTitle (Get-AppTitle -DayChange $totalDayChange -DayChangePct $totalDayChangePct `
+                    -ShowValues ($showValuesInTitle -and -not $script:hideAmounts) -Severity $severity -Updated $dataTime)
+            return
+        }
+
+        if ($script:viewMode -eq "Allocation") {
+            $viewName = "Portfolio allocation"
+            $viewLines = Get-AllocationView -Plan $plan -Tolerance $tolerancePoints -Contribution $script:contribution -Width $consoleWidth
             $script:renderedTitle = "$viewName $((Get-Date).ToString('dd/MM/yyyy HH:mm'))"
             $severity = Get-HighestIssueSeverity
             $header = Get-ReportHeader -Title $script:renderedTitle -Width $consoleWidth -Severity $severity
@@ -4248,36 +4614,31 @@ while ($true) {
             if ($overwideView -or ($viewLines.Count + $viewLegend.Count + 5) -gt $consoleHeight) {
                 $compactLines = [System.Collections.Generic.List[string]]::new()
                 $compactLines.Add($viewName)
-                if ($script:viewMode -eq "Allocation") {
-                    if (-not $plan.HasTargets) { $compactLines.Add("No targets set.") }
-                    foreach ($row in $plan.Rows) {
-                        $rowText = "$($row.Key): $(Format-NumberLocalized $row.CurrentPct 1)%"
-                        if ($plan.HasTargets) { $rowText += " / $(Format-NumberLocalized $row.TargetPct 1)% target" }
-                        $compactLines.Add($rowText)
+                if (-not $plan.HasTargets) { $compactLines.Add("No targets set.") }
+                foreach ($row in $plan.Rows) {
+                    $rowText = "$(Format-AllocationKey -Key $row.Key -Mode $plan.Mode -Width 0): $(Format-NumberLocalized $row.CurrentPct 1)%"
+                    if ($plan.HasTargets) {
+                        $targetText = if ($row.FixedTarget) { "EUR $(Format-Amount $row.TargetAmount)" } else { "$(Format-NumberLocalized $row.TargetPct 1)%" }
+                        $rowText += " / $targetText target"
                     }
+                    $compactLines.Add($rowText)
                 }
-                else {
-                    if ($periodRows.Count -eq 0) { $compactLines.Add("Benchmark data unavailable.") }
-                    else { $compactLines.Add("Portfolio / benchmark") }
-                    foreach ($row in $periodRows) {
-                        $portfolioPct = if ($null -eq $row.Portfolio) { "N/A" } else { "$(Format-NumberLocalized ($row.Portfolio * 100) 2)%" }
-                        $benchmarkPct = if ($null -eq $row.Benchmark) { "N/A" } else { "$(Format-NumberLocalized ($row.Benchmark * 100) 2)%" }
-                        $compactLines.Add("$($row.Period): $portfolioPct / $benchmarkPct")
-                    }
-                }
-                $viewLegend = if ($script:viewMode -eq "Allocation") {
-                    @("${White}C${Gray} contribution  ${ESC}[91mEsc${Gray} back${Reset}")
-                }
-                else { @("${ESC}[91mEsc${Gray} back${Reset}") }
-                $availableViewRows = [math]::Max(1, $consoleHeight - 4)
+                $contributionText = if ($script:editingContribution) {
+                    "${ESC}[97;100mC${ESC}[49m${Gray}${ESC}[7montribution${ESC}[27m"
+                } else { "${White}C${Gray}ontribution" }
+                $viewLegend = @("${ESC}[91mEsc${Gray} back  ${White}Q${Gray}uit  ${contributionText}${Reset}")
+                $availableViewRows = [math]::Max(1, $consoleHeight - 4 - $viewLegend.Count)
                 $hiddenViewRows = $compactLines.Count -gt $availableViewRows
                 $viewLines = @($compactLines | Select-Object -First ($availableViewRows - [int]$hiddenViewRows) | ForEach-Object {
-                        if ($_.Length -ge $consoleWidth) { $_.Substring(0, $consoleWidth - 4) + "..." } else { $_ }
+                        if ((Get-VisibleLength $_) -ge $consoleWidth) {
+                            $plain = $_ -replace "\x1b\[[0-9;]*m", ""
+                            $plain.Substring(0, $consoleWidth - 4) + "..."
+                        } else { $_ }
                     })
                 if ($hiddenViewRows) { $viewLines += "... enlarge for more" }
             }
             $viewText = "$ESC[2J$ESC[H$header`n" + ($viewLines -join "`n") +
-                "`n" + ($viewLegend -join "`n")
+                "`n" + ("=" * $consoleWidth) + "`n" + ($viewLegend -join "`n")
             if ($script:statusMessage) {
                 $viewStatus = $script:statusMessage
                 if ($viewStatus.Length -ge $consoleWidth) { $viewStatus = $viewStatus.Substring(0, $consoleWidth - 4) + "..." }
@@ -4300,7 +4661,7 @@ while ($true) {
 
         $maxTitleWidth = 0
         foreach ($item in $portfolio) {
-            $category = Get-AssetCategory $item.Ticker $item.Name
+            $category = Get-AssetCategory $item.Ticker $item.Name $item.QuoteType
             $title = "$($category.Color)$($category.Label)$Reset ${White}$($item.Ticker) ${Reset}$($item.Name)${Reset}"
             $maxTitleWidth = [math]::Max($maxTitleWidth, (Get-VisibleLength $title))
         }
@@ -4315,7 +4676,7 @@ while ($true) {
             $gainColor = Get-TrendColor $item.Gain
             $dcColor = Get-TrendColor $item.DayChangeTotal
 
-            $cat = Get-AssetCategory $item.Ticker $item.Name
+            $cat = Get-AssetCategory $item.Ticker $item.Name $item.QuoteType
             $labelFormatted = "$($cat.Color)$($cat.Label)$Reset"
 
             $qtyStr = if ($script:hideAmounts) { "***" } else { Format-TableCell $item.Qty (Format-QtyLocalized $item.Qty) }
@@ -4554,7 +4915,7 @@ while ($true) {
 
             $assetLines = [System.Collections.Generic.List[string]]::new()
             foreach ($item in $portfolio) {
-                $category = Get-AssetCategory $item.Ticker $item.Name
+                $category = Get-AssetCategory $item.Ticker $item.Name $item.QuoteType
                 $amount = if ($script:hideAmounts) { "***" } else { Format-NumberLocalized $item.DayChangeTotal 2 }
                 $percent = Format-NumberLocalized $item.DayChangePct 2
                 $assetLines.Add("$($category.Foreground)$($item.Ticker)${Reset}  Day: $(Get-TrendColor $item.DayChangeTotal)$amount ($percent%)${Reset}")
